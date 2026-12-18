@@ -2,7 +2,7 @@
 
 ## Privacy
 
-hogtie reads information about your PC and shows it to you. It has no account, no telemetry and no updater, and it makes no network connection of its own.
+hawgtie reads information about your PC and shows it to you. It has no account, no telemetry and no updater, and it makes no network connection of its own.
 
 Two buttons open your web browser, and only when you click them:
 
@@ -11,7 +11,7 @@ Two buttons open your web browser, and only when you click them:
 | **Look up hash on VirusTotal** | The file's SHA-256 fingerprint. Never the file. |
 | **Search online** | The program's file name. |
 
-When hogtie runs as an MCP server, the assistant you connected can read the same information the window shows. See [MCP server](mcp.md).
+When hawgtie runs as an MCP server, the assistant you connected can read the same information the window shows. See [MCP server](mcp.md).
 
 ## Known limits
 
@@ -21,22 +21,22 @@ When hogtie runs as an MCP server, the assistant you connected can read the same
 | Status is nearly always "Runnable" | Windows reports little more than that for a running process. |
 | GPU figures are totals | Use is added up over programs, so on a PC with two graphics adapters you see them combined. |
 | Dashes for system processes | Windows protects them. Running as administrator shows more. |
-| Shortcuts show a dash for State | hogtie does not follow a shortcut to its program. |
+| Shortcuts show a dash for State | hawgtie does not follow a shortcut to its program. |
 | Scheduled tasks cannot be switched | Use Windows Task Scheduler. |
 
 ## Troubleshooting
 
-**A service action fails.** Most services need administrator rights. Close hogtie, right-click it and choose **Run as administrator**.
+**A service action fails.** Most services need administrator rights. Close hawgtie, right-click it and choose **Run as administrator**.
 
-**End task does nothing.** The process is protected or owned by another account. Run hogtie as administrator and try again. Some security software cannot be ended at all.
+**End task does nothing.** The process is protected or owned by another account. Run hawgtie as administrator and try again. Some security software cannot be ended at all.
 
-**Hardware details say "Reading hardware details…".** hogtie asks Windows for them when it starts, which takes a few seconds. If they never appear, Windows' management service did not answer, and the rest of hogtie is unaffected.
+**Hardware details say "Reading hardware details…".** hawgtie asks Windows for them when it starts, which takes a few seconds. If they never appear, Windows' management service did not answer, and the rest of hawgtie is unaffected.
 
 **Enable or disable fails for a startup entry.** Entries for **All users** need administrator rights.
 
 **The numbers differ from Task Manager.** Both sample at their own moments, and they round differently. Memory here is the working set, which is what Task Manager calls "Memory" in its Details tab.
 
-**hogtie itself is using CPU.** Choose a slower update speed with `Alt+S`. The status bar shows what hogtie is using.
+**hawgtie itself is using CPU.** Choose a slower update speed with `Alt+S`. The status bar shows what hawgtie is using.
 
 ## See also
 

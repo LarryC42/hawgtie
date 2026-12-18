@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-Every button in hogtie shows its shortcut when you hover over it. This page lists them all.
+Every button in hawgtie shows its shortcut when you hover over it. This page lists them all.
 
 ## Everywhere
 

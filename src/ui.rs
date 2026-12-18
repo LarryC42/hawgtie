@@ -454,7 +454,7 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
         if let Some(img) = icon_image(app, 20.0) {
             ui.add(img);
         }
-        ui.label(RichText::new("hogtie").strong().size(15.0));
+        ui.label(RichText::new("hawgtie").strong().size(15.0));
         ui.add_space(10.0);
         let mut tab = app.tab;
         for (t, icon, label) in [
@@ -485,7 +485,7 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
             app.help_open = !app.help_open;
             app.help_focus = app.help_open;
         }
-        if icon_button(ui, Icon::Info, "About hogtie", "", true) {
+        if icon_button(ui, Icon::Info, "About hawgtie", "", true) {
             app.about_open = true;
         }
     });
@@ -559,7 +559,7 @@ fn footer(app: &App, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!(
-                    "{}hogtie: {:.1}% CPU · {}",
+                    "{}hawgtie: {:.1}% CPU · {}",
                     if app.frozen { "FROZEN (Alt+F resumes) · " } else { "" },
                     s.self_cpu,
                     fmt_bytes(s.self_mem)
@@ -2760,7 +2760,7 @@ fn load_icon(app: &mut App, ctx: &egui::Context) {
     app.icon_tried = true;
     if let Some((w, h, rgba)) = crate::icon::rgba() {
         let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        app.icon_tex = Some(ctx.load_texture("hogtie-icon", img, egui::TextureOptions::LINEAR));
+        app.icon_tex = Some(ctx.load_texture("hawgtie-icon", img, egui::TextureOptions::LINEAR));
     }
 }
 
@@ -3031,7 +3031,7 @@ fn hero(ui: &mut Ui, art: &Art, t: f32) -> egui::Response {
         p.add(Shape::mesh(shade));
         let at = Pos2::new(rect.center().x + 60.0, rect.top() + 52.0 + (1.0 - title) * 14.0);
         for (off, col) in [(Vec2::new(0.0, 3.0), Color32::from_black_alpha(200)), (Vec2::ZERO, Color32::WHITE)] {
-            p.text(at + off, Align2::CENTER_CENTER, "hogtie", FontId::proportional(58.0), fade(col, title));
+            p.text(at + off, Align2::CENTER_CENTER, "hawgtie", FontId::proportional(58.0), fade(col, title));
         }
         let sub = ramp(t, t_catch + 0.8, t_catch + 1.5);
         p.text(
@@ -3082,7 +3082,7 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: String, level: Option<
         });
 }
 
-/// What hogtie does, for the About box: a colour, one word, one line.
+/// What hawgtie does, for the About box: a colour, one word, one line.
 const FEATURES: [(Color32, &str, &str); 5] = [
     (CPU_C, "See", "Every process, service and startup entry, with its owner."),
     (MEM_C, "Understand", "Live graphs, and bars that show which program uses what."),
@@ -3091,7 +3091,7 @@ const FEATURES: [(Color32, &str, &str); 5] = [
     (GPU_C, "Automate", "A built-in MCP server, so Claude can investigate for you."),
 ];
 
-/// The About box: the story of the name, live figures, what hogtie does, and where to go next.
+/// The About box: the story of the name, live figures, what hawgtie does, and where to go next.
 fn about_window(app: &mut App, ctx: &egui::Context) {
     if !app.about_open {
         app.about_t0 = -1.0;
@@ -3116,7 +3116,7 @@ fn about_window(app: &mut App, ctx: &egui::Context) {
     let s = &app.s;
     let os = if s.os.is_empty() { "Windows".to_string() } else { s.os.clone() };
     let details = format!(
-        "hogtie {version}\nWindows: {os}\nComputer: {}\nProcessor: {} · {} logical cores\nMemory: {}\nUp time: {}",
+        "hawgtie {version}\nWindows: {os}\nComputer: {}\nProcessor: {} · {} logical cores\nMemory: {}\nUp time: {}",
         s.host,
         s.cpu_brand.trim(),
         s.cores,
@@ -3126,7 +3126,7 @@ fn about_window(app: &mut App, ctx: &egui::Context) {
     let mem_frac = s.mem_used as f32 / s.mem_total.max(1) as f32;
     let (mut close, mut help, mut licenses, mut copy, mut replay) = (false, false, false, false, false);
     let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0.0);
-    egui::Window::new("About hogtie")
+    egui::Window::new("About hawgtie")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -3144,7 +3144,7 @@ fn about_window(app: &mut App, ctx: &egui::Context) {
                     if let Some(img) = icon_image(app, 30.0) {
                         ui.add(img);
                     }
-                    ui.label(RichText::new("hogtie").size(22.0).strong());
+                    ui.label(RichText::new("hawgtie").size(22.0).strong());
                     ui.add_space(4.0);
                     chip(ui, format!("Version {version}"));
                     chip(ui, "Windows");
@@ -3194,7 +3194,7 @@ fn about_window(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(
-                        "hogtie makes no network connection of its own. A file fingerprint or a program name only leaves this PC when you click a lookup button.",
+                        "hawgtie makes no network connection of its own. A file fingerprint or a program name only leaves this PC when you click a lookup button.",
                     )
                     .small()
                     .weak(),
@@ -3204,7 +3204,7 @@ fn about_window(app: &mut App, ctx: &egui::Context) {
                     help = ui.button("Help   F1").clicked();
                     licenses = ui
                         .button("Licenses")
-                        .on_hover_text("The open-source components hogtie is built from")
+                        .on_hover_text("The open-source components hawgtie is built from")
                         .clicked();
                     copy = ui
                         .button("Copy details")
@@ -3317,7 +3317,7 @@ fn help_window(app: &mut App, ctx: &egui::Context) {
 
     let mut open = true;
     let mut link = None;
-    egui::Window::new("hogtie Help")
+    egui::Window::new("hawgtie Help")
         .open(&mut open)
         .collapsible(false)
         .default_size([940.0, 620.0])

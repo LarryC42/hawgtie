@@ -8,7 +8,7 @@ This tour shows you where everything is. You will not change anything on your PC
 
 Find the bar along the bottom of the window. It shows how busy the processor is, how much memory is in use, and how long Windows has been running. It stays there on every tab, so you always know the PC's overall state.
 
-At the right end you can see what hogtie itself is using. It should be a fraction of one percent.
+At the right end you can see what hawgtie itself is using. It should be a fraction of one percent.
 
 ## 2. Find a program
 
@@ -36,7 +36,7 @@ You are on the **Processes** tab, and the cursor is already in the filter box un
 
 ## 5. Discover the shortcuts
 
-Hover the mouse over any button. A tip appears with the button's name and its shortcut. This works for every button in hogtie, so you never need to memorize a list.
+Hover the mouse over any button. A tip appears with the button's name and its shortcut. This works for every button in hawgtie, so you never need to memorize a list.
 
 ## What you learned
 

@@ -1,8 +1,8 @@
-//! The hogtie icon, from hogtie.ico (embedded in the program), for the window and the About box.
+//! The hawgtie icon, from hawgtie.ico (embedded in the program), for the window and the About box.
 
 use eframe::egui::IconData;
 
-const ICO: &[u8] = include_bytes!("../hogtie.ico");
+const ICO: &[u8] = include_bytes!("../hawgtie.ico");
 
 /// The icon's pixels as RGBA, or None if the file cannot be decoded.
 pub fn rgba() -> Option<(u32, u32, Vec<u8>)> {

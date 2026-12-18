@@ -1,6 +1,6 @@
 # Processes
 
-The Processes tab lists every program running on the PC. One row is always selected, and the panel below the list shows everything hogtie knows about it.
+The Processes tab lists every program running on the PC. One row is always selected, and the panel below the list shows everything hawgtie knows about it.
 
 ![The Processes tab, with a filter box under each heading and one process selected](../img/processes.png)
 
@@ -65,7 +65,7 @@ Click a column heading to sort by it. Click again to reverse the order. An arrow
 | **User** | The account that owns it. |
 | **Path** | The full path of the program file. |
 
-Name, PID and Status always show, because their filters are how you find things. A dash means Windows would not give hogtie that value, which is normal for protected system processes.
+Name, PID and Status always show, because their filters are how you find things. A dash means Windows would not give hawgtie that value, which is normal for protected system processes.
 
 ## Acting on a process
 

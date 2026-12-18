@@ -43,7 +43,7 @@ Hover over any button to see what it does and its shortcut.
 **What leaves your PC.** The signature check and the fingerprint are worked out on this PC. Nothing is sent anywhere until you click **Look up hash on VirusTotal** or **Search online**, and then only the fingerprint or the program name goes to your browser. The file itself never leaves.
 
 > [!NOTE]
-> If hogtie cannot read the file, usually because the process is protected by Windows, it says there is no file path. Run hogtie as administrator to see more.
+> If hawgtie cannot read the file, usually because the process is protected by Windows, it says there is no file path. Run hawgtie as administrator to see more.
 
 ## See also
 

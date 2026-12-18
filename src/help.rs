@@ -30,7 +30,7 @@ pub const TOPICS: &[Topic] = &[
     topic!("Tutorials", "5. Make your PC start faster", "tutorials/", "05-faster-startup.md"),
     topic!("Tutorials", "6. Control Windows services", "tutorials/", "06-services.md"),
     topic!("Tutorials", "7. Work without the mouse", "tutorials/", "07-keyboard-only.md"),
-    topic!("Tutorials", "8. Let Claude use hogtie", "tutorials/", "08-claude-mcp.md"),
+    topic!("Tutorials", "8. Let Claude use hawgtie", "tutorials/", "08-claude-mcp.md"),
     topic!("Reference", "The window", "reference/", "window.md"),
     topic!("Reference", "Overview", "reference/", "overview.md"),
     topic!("Reference", "Processes", "reference/", "processes.md"),

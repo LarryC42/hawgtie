@@ -1,10 +1,10 @@
-# Welcome to hogtie
+# Welcome to hawgtie
 
-hogtie shows you everything running on your PC and lets you rope it in: end a runaway program, see what is eating memory, switch off things that start by themselves, and check whether a file can be trusted.
+hawgtie shows you everything running on your PC and lets you rope it in: end a runaway program, see what is eating memory, switch off things that start by themselves, and check whether a file can be trusted.
 
-![The hogtie About box: a wrangler with a roped hog](img/about.png)
+![The hawgtie About box: a wrangler with a roped hog](img/about.png)
 
-It is built to be quick. Almost everything has a keyboard shortcut, every list can be filtered as you type, and hogtie itself uses very little of the PC it is watching.
+It is built to be quick. Almost everything has a keyboard shortcut, every list can be filtered as you type, and hawgtie itself uses very little of the PC it is watching.
 
 ## The five tabs
 
@@ -29,7 +29,7 @@ Press `F6` to move to the next tab and `Shift+F6` to go back.
 5. [Make your PC start faster](tutorials/05-faster-startup.md)
 6. [Control Windows services](tutorials/06-services.md)
 7. [Work without the mouse](tutorials/07-keyboard-only.md)
-8. [Let Claude use hogtie](tutorials/08-claude-mcp.md)
+8. [Let Claude use hawgtie](tutorials/08-claude-mcp.md)
 
 ## Looking something up?
 

@@ -208,7 +208,7 @@ pub fn control(name: &str, op: Op) -> Result<String, String> {
             let e = std::io::Error::last_os_error();
             CloseServiceHandle(scm);
             return Err(format!(
-                "cannot open the service ({e}). Run hogtie as administrator."
+                "cannot open the service ({e}). Run hawgtie as administrator."
             ));
         }
         let result = run_op(svc, op);

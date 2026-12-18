@@ -37,7 +37,7 @@ A spinner shows while an action is in progress, since stopping a service can tak
 
 ## Administrator rights
 
-Windows only lets administrators control most services. If an action fails with a message about opening the service, close hogtie and start it again with **Run as administrator**.
+Windows only lets administrators control most services. If an action fails with a message about opening the service, close hawgtie and start it again with **Run as administrator**.
 
 > [!WARNING]
 > Stopping a service that other parts of Windows depend on can break features until you start it again or restart the PC. If you are not sure what a service does, search for its name first.

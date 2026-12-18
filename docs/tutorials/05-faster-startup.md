@@ -53,7 +53,7 @@ To stop it immediately as well, press `Ctrl+Shift+X`.
 
 ## What cannot be switched here
 
-Entries listed as scheduled tasks or **Registry RunOnce** have no switch in hogtie. Entries with the scope **All users** need hogtie to be started with **Run as administrator**.
+Entries listed as scheduled tasks or **Registry RunOnce** have no switch in hawgtie. Entries with the scope **All users** need hawgtie to be started with **Run as administrator**.
 
 ## What you learned
 

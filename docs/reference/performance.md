@@ -56,7 +56,7 @@ Disk and network graphs rescale themselves to the busiest moment on screen, roun
 
 ## Hardware
 
-Each section lists the hardware behind it: the processor, each memory module with its speed, each graphics adapter with its driver version, each disk with its model and size, and each network adapter with its link speed. hogtie reads this once when it starts, so it appears a few seconds after the window opens.
+Each section lists the hardware behind it: the processor, each memory module with its speed, each graphics adapter with its driver version, each disk with its model and size, and each network adapter with its link speed. hawgtie reads this once when it starts, so it appears a few seconds after the window opens.
 
 ## See also
 

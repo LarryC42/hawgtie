@@ -1,4 +1,4 @@
-//! hogtie's look: a slate dark theme and a matching light theme, applied once at start-up.
+//! hawgtie's look: a slate dark theme and a matching light theme, applied once at start-up.
 //! egui picks between them from the Windows app mode.
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, TextStyle, Theme, Visuals};

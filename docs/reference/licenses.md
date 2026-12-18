@@ -1,6 +1,6 @@
 # Licenses
 
-hogtie is built from open-source components. This page lists every one that is compiled into the program, with the licence its authors publish it under.
+hawgtie is built from open-source components. This page lists every one that is compiled into the program, with the licence its authors publish it under.
 
 ## Summary
 
@@ -36,7 +36,7 @@ hogtie is built from open-source components. This page lists every one that is c
 | Noto Emoji (bundled by egui) | SIL Open Font License 1.1 |
 | emoji-icon-font (bundled by egui) | MIT |
 | Phosphor Icons (the button and tab icons) | MIT |
-| About box photographs | Made for hogtie with an AI image model |
+| About box photographs | Made for hawgtie with an AI image model |
 
 ## Components (238)
 

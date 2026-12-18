@@ -6,7 +6,7 @@ Services are the background programs behind printing, audio, updates and much el
 
 ## Before you start
 
-Most services can only be controlled by an administrator. Close hogtie, right-click it, and choose **Run as administrator**.
+Most services can only be controlled by an administrator. Close hawgtie, right-click it, and choose **Run as administrator**.
 
 ## 1. Find the service
 
@@ -21,7 +21,7 @@ The columns tell you its state now (**Running**), how it starts (**Automatic**),
 
 Press `Ctrl+Shift+T`, or right-click the row and choose **Restart** from the round menu.
 
-A spinner appears in the toolbar while hogtie stops the service, waits for it to finish stopping, and starts it again. A message above the list tells you the result. The **PID** changes, which shows a fresh process is running.
+A spinner appears in the toolbar while hawgtie stops the service, waits for it to finish stopping, and starts it again. A message above the list tells you the result. The **PID** changes, which shows a fresh process is running.
 
 This is the classic fix for a print job that will not clear.
 
@@ -56,7 +56,7 @@ The second filter is a good health check. An **Automatic** service that is **Sto
 ## Staying safe
 
 - Restarting is safer than stopping. The feature comes straight back.
-- hogtie does not change a service's **Start type**, so nothing you do here survives a restart of the PC. If something goes wrong, restarting Windows puts every service back as it was.
+- hawgtie does not change a service's **Start type**, so nothing you do here survives a restart of the PC. If something goes wrong, restarting Windows puts every service back as it was.
 - If you do not know what a service does, search for its short name from the **Service** column before you touch it.
 
 ## What you learned

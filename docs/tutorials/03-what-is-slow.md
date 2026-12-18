@@ -33,7 +33,7 @@ Processes with the same name are added together. A browser running forty process
 
 ## 3. Jump to the program
 
-Click a segment. hogtie switches to **Processes** with that program's largest process selected, ready for you to inspect or end.
+Click a segment. hawgtie switches to **Processes** with that program's largest process selected, ready for you to inspect or end.
 
 ## 4. Read memory properly
 
@@ -54,7 +54,7 @@ Press `Alt+V` again to return to the summary.
 
 ## 6. Check the hardware
 
-Under **Hardware** in each section, hogtie lists what is installed. Two things worth a look:
+Under **Hardware** in each section, hawgtie lists what is installed. Two things worth a look:
 
 - **Memory:** each module shows its rated speed and the speed it is configured to run at. If the configured speed is much lower, the memory profile is not enabled in the PC's firmware settings.
 - **Network:** the link speed. A wired connection showing 100 Mb/s on a gigabit network usually means a damaged cable.

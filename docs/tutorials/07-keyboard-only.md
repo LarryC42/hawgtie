@@ -2,7 +2,7 @@
 
 **Level: advanced · 10 minutes**
 
-hogtie is designed so that your hands never have to leave the keyboard. Put the mouse aside for this one.
+hawgtie is designed so that your hands never have to leave the keyboard. Put the mouse aside for this one.
 
 ## The three ideas
 
@@ -82,4 +82,4 @@ Once these are in your fingers, a health check takes seconds:
 - `Tab` moves between filters and they combine.
 - `F6` and `Shift+F6` move between tabs, `Alt+S` changes the speed, `F1` opens help.
 
-**Next:** [Let Claude use hogtie](08-claude-mcp.md)
+**Next:** [Let Claude use hawgtie](08-claude-mcp.md)

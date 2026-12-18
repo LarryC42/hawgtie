@@ -9,11 +9,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
-copy /y "target\release\hogtie.exe" "hogtie.exe" >nul
+copy /y "target\release\hawgtie.exe" "hawgtie.exe" >nul
 if errorlevel 1 (
     echo Could not copy the executable to the project root.
     exit /b 1
 )
 
-echo Built hogtie.exe in %~dp0
+echo Built hawgtie.exe in %~dp0
 endlocal

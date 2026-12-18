@@ -1,9 +1,9 @@
-//! hogtie: a lightweight, information-dense replacement for Windows Task Manager.
+//! hawgtie: a lightweight, information-dense replacement for Windows Task Manager.
 //!
 //! Modes:
-//!   hogtie.exe            open the window
-//!   hogtie.exe --mcp      run as a headless MCP server on stdin/stdout (no window)
-//!   hogtie.exe --mcp --show   MCP server, and also open the window
+//!   hawgtie.exe            open the window
+//!   hawgtie.exe --mcp      run as a headless MCP server on stdin/stdout (no window)
+//!   hawgtie.exe --mcp --show   MCP server, and also open the window
 
 // Release builds use the GUI subsystem, so launching the app never opens a console window.
 // MCP mode still works: stdin/stdout are the pipes the client gives the process.
@@ -53,7 +53,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("hogtie")
+            .with_title("hawgtie")
             .with_icon(std::sync::Arc::new(icon::window_icon()))
             .with_decorations(false)
             .with_active(!background)
@@ -64,7 +64,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "hogtie",
+        "hawgtie",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);

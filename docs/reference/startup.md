@@ -23,7 +23,7 @@ Scheduled tasks take a few seconds to read. A spinner shows while they load, and
 | Column | Meaning |
 |---|---|
 | **Name** | The entry's name. |
-| **State** | **Running** if its program is running now, **Stopped** if not. A dash means hogtie cannot tell, which is the case for shortcuts. |
+| **State** | **Running** if its program is running now, **Stopped** if not. A dash means hawgtie cannot tell, which is the case for shortcuts. |
 | **Enabled** | **Yes** if it will start at the next sign-in. |
 | **Started by**, **Scope** | Where it is registered, and for whom. |
 | **Command** | What it runs. |
@@ -50,8 +50,8 @@ Right-click an entry for a round menu with the same actions: enable or disable a
 
 ## What cannot be switched here
 
-- **Scheduled tasks** and **RunOnce** entries have no on/off switch in hogtie. Use Task Scheduler for tasks.
-- **All users** entries need administrator rights. Start hogtie with **Run as administrator** to change them.
+- **Scheduled tasks** and **RunOnce** entries have no on/off switch in hawgtie. Use Task Scheduler for tasks.
+- **All users** entries need administrator rights. Start hawgtie with **Run as administrator** to change them.
 
 ## See also
 

@@ -1,6 +1,6 @@
 <h1 align="center">
-  <img src="hogtie.ico" width="56" alt=""><br>
-  hogtie
+  <img src="hawgtie.ico" width="56" alt=""><br>
+  hawgtie
 </h1>
 
 <p align="center"><b>Every runaway program, roped and tied.</b><br>
@@ -8,7 +8,7 @@ A Windows Task Manager replacement that shows more, asks less of your PC, and lo
 
 ![The Overview tab: a live 3D map of every running program around the PC's core, with cards for CPU, cores, GPU, network, memory, disk, services and startup](docs/img/readme/overview.png)
 
-hogtie is one small executable written in Rust with [egui](https://github.com/emilk/egui). It needs no installer and no background service, and nothing leaves your PC unless you press a button that says so.
+hawgtie is one small executable written in Rust with [egui](https://github.com/emilk/egui). It needs no installer and no background service, and nothing leaves your PC unless you press a button that says so.
 
 ## What you get
 
@@ -70,7 +70,7 @@ Press `F1` for the full manual inside the app: eight tutorials from first look t
 
 ## Privacy
 
-- hogtie makes no network connection on its own.
+- hawgtie makes no network connection on its own.
 - Signature checks and file hashes run on your PC.
 - A VirusTotal lookup sends only the file's SHA-256. A web search sends only the program's name. Each happens only when you press its button, and opens in your browser.
 
@@ -92,10 +92,10 @@ cargo build --release
 ```
 
 ```powershell
-.\target\release\hogtie.exe
+.\target\release\hawgtie.exe
 ```
 
-`build.cmd` does the same and copies `hogtie.exe` to the project root.
+`build.cmd` does the same and copies `hawgtie.exe` to the project root.
 
 ### Start-up options
 
@@ -111,7 +111,7 @@ cargo build --release
 The same executable is a read-only [MCP](https://modelcontextprotocol.io) server, so an assistant such as Claude can answer "what is using my memory?" from live data.
 
 ```powershell
-.\target\release\hogtie.exe --mcp
+.\target\release\hawgtie.exe --mcp
 ```
 
 It can list processes, services and startup entries, summarise the system, and check a file's signature and hash. It cannot end a process or change a setting. See the [MCP reference](docs/reference/mcp.md).
@@ -119,7 +119,7 @@ It can list processes, services and startup entries, summarise the system, and c
 ## Limits
 
 - Per-process network use is not shown. Windows only provides it through tracing that needs administrator rights.
-- Protected system processes cannot be ended. hogtie reports that access was denied.
+- Protected system processes cannot be ended. hawgtie reports that access was denied.
 - `Ctrl+Shift+Esc` still opens the built-in Task Manager. Windows reserves that shortcut.
 
 ## Credits

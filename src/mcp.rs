@@ -46,7 +46,7 @@ pub fn run() {
             "initialize" => Some(json!({
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hogtie", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": "hawgtie", "version": env!("CARGO_PKG_VERSION")}
             })),
             "ping" => Some(json!({})),
             "tools/list" => Some(json!({"tools": tools()})),

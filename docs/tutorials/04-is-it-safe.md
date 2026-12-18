@@ -30,7 +30,7 @@ Click **Check signature** in the details panel. The check runs on your PC and ta
 
 ## 3. Compute the fingerprint
 
-Click **Compute SHA-256**. hogtie reads the file and shows a 64-character fingerprint. Nothing has left your PC yet.
+Click **Compute SHA-256**. hawgtie reads the file and shows a 64-character fingerprint. Nothing has left your PC yet.
 
 ## 4. Ask VirusTotal
 

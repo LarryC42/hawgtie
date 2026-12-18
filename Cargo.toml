@@ -1,5 +1,5 @@
 [package]
-name = "hogtie"
+name = "hawgtie"
 version = "0.1.0"
 edition = "2024"
 description = "A lightweight Windows task manager replacement written in Rust with egui"

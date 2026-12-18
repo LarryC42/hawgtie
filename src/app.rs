@@ -639,6 +639,10 @@ impl App {
     pub fn open_at(&mut self, name: &str) {
         let (tab, section) = name.split_once(':').unwrap_or((name, ""));
         // `help:performance.md` opens Help on that page.
+        if tab == "about" {
+            self.about_open = true;
+            return;
+        }
         if tab == "help" {
             self.help_open = true;
             self.help_topic = crate::help::topic_for_link(section).unwrap_or(0);

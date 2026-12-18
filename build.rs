@@ -1,13 +1,13 @@
-//! Embeds hogtie.ico as the executable's icon and sets its version details.
+//! Embeds hawgtie.ico as the executable's icon and sets its version details.
 
 fn main() {
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("hogtie.ico");
-        res.set("ProductName", "hogtie");
-        res.set("FileDescription", "hogtie");
-        res.compile().expect("could not embed hogtie.ico");
+        res.set_icon("hawgtie.ico");
+        res.set("ProductName", "hawgtie");
+        res.set("FileDescription", "hawgtie");
+        res.compile().expect("could not embed hawgtie.ico");
     }
-    println!("cargo:rerun-if-changed=hogtie.ico");
+    println!("cargo:rerun-if-changed=hawgtie.ico");
 }
