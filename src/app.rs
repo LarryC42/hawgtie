@@ -22,6 +22,7 @@ pub const INTERVALS: [(&str, u64); 4] =
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Overview,
     Processes,
     Performance,
     Services,
@@ -138,6 +139,34 @@ pub struct App {
     /// Index of the first row the process table showed, and how many rows fit, last frame.
     pub table_top: usize,
     pub table_vis: usize,
+    /// Set when another tab picked a process: Processes then shows it mid-list.
+    pub center_sel: bool,
+    /// Overview map: where each program's body is now (it glides) and its orbit
+    /// slot, and the chosen program.
+    pub orbs: HashMap<String, (f32, f32, f32, usize)>,
+    pub ov_sel: Option<String>,
+    /// Overview: the filter text, the camera, the orbit clock and its pace, whether the
+    /// pointer was on a body last frame, and the last frame the tab was drawn.
+    pub ov_filter: String,
+    pub ov_yaw: f32,
+    pub ov_pitch: f32,
+    pub ov_t: f32,
+    pub ov_speed: f32,
+    pub ov_hover: bool,
+    pub ov_frame: u64,
+    /// Freeze: the process list stops updating, so nothing moves while it is read.
+    pub frozen: bool,
+    /// Startup right-click menu: where it opened and on which row; and its pending pick.
+    pub startup_menu: Option<(eframe::egui::Pos2, usize)>,
+    pub startup_do: Option<crate::ui::StartPick>,
+    /// Screen row the selection sits in, counted from the top of the list.
+    pub table_slot: usize,
+    pub center_until: f64,
+    /// egui's clock at the start of this frame.
+    pub now: f64,
+    /// First row shown in the Services and Startup lists.
+    pub svc_top: usize,
+    pub startup_top: usize,
 
     // Process table.
     /// Filter text for Name, PID and Status (see `PROC_FILTERS`).
@@ -188,7 +217,25 @@ pub struct App {
     pub msg: String,
     /// About box open, and its icon once loaded.
     pub about_open: bool,
-    pub about_icon: Option<eframe::egui::TextureHandle>,
+    /// The app icon as a texture, and whether loading it has been tried.
+    pub icon_tex: Option<eframe::egui::TextureHandle>,
+    pub icon_tried: bool,
+    /// About box: its photographs, whether loading was tried, and when its story began.
+    pub art: Option<crate::ui::Art>,
+    pub art_tried: bool,
+    pub about_t0: f64,
+    /// Help window: open, search box wants the keyboard, chosen topic, search text, the
+    /// rendered page, and which topic that page holds.
+    pub help_open: bool,
+    pub help_focus: bool,
+    pub help_topic: usize,
+    pub help_filter: String,
+    pub help_view: kit_shell::markdown::MarkdownView,
+    pub help_shown: Option<usize>,
+    /// Counts topic changes; each gets its own scroll position.
+    pub help_visit: u64,
+    /// Help screenshots already turned into textures, by file name.
+    pub help_pics: std::collections::HashMap<String, eframe::egui::TextureHandle>,
     /// Hardware names and specs, read once in the background at start-up.
     pub hw: crate::hardware::Hardware,
     hw_job: Option<JoinHandle<crate::hardware::Hardware>>,
@@ -204,7 +251,7 @@ impl App {
     pub fn new() -> Self {
         Self {
             s: Sampler::new(),
-            tab: Tab::Processes,
+            tab: Tab::Overview,
             interval_idx: 1,
             primed: false,
             last_tick: Instant::now(),
@@ -226,6 +273,24 @@ impl App {
             scroll_req: None,
             table_top: 0,
             table_vis: 0,
+            center_sel: false,
+            orbs: HashMap::new(),
+            ov_sel: None,
+            ov_filter: String::new(),
+            ov_yaw: 0.0,
+            ov_pitch: 0.9,
+            ov_t: 0.0,
+            ov_speed: 1.0,
+            ov_hover: false,
+            ov_frame: 0,
+            frozen: false,
+            startup_menu: None,
+            startup_do: None,
+            table_slot: 0,
+            center_until: 0.0,
+            now: 0.0,
+            svc_top: 0,
+            startup_top: 0,
             pfilt: Default::default(),
             pfocus: 0,
             sort: Col::Name,
@@ -257,7 +322,19 @@ impl App {
             jobs: Vec::new(),
             msg: String::new(),
             about_open: false,
-            about_icon: None,
+            icon_tex: None,
+            icon_tried: false,
+            art: None,
+            art_tried: false,
+            about_t0: -1.0,
+            help_open: false,
+            help_focus: false,
+            help_topic: 0,
+            help_filter: String::new(),
+            help_view: kit_shell::markdown::MarkdownView::new(),
+            help_shown: None,
+            help_visit: 0,
+            help_pics: std::collections::HashMap::new(),
             hw: Default::default(),
             hw_job: Some(std::thread::spawn(crate::hardware::load)),
             chrome: Default::default(),
@@ -273,6 +350,8 @@ impl App {
         self.s.sample_base();
         let now = Instant::now();
         match self.tab {
+            // Frozen: the process list holds still. Everything else keeps updating.
+            Tab::Processes if self.frozen => {}
             Tab::Processes => {
                 self.s.sample_processes();
                 self.view_dirty = true;
@@ -284,6 +363,10 @@ impl App {
                 }
             }
             Tab::Startup => {
+                // Which entries are running is read from the process list: make sure there is one.
+                if self.s.procs.is_empty() {
+                    self.s.sample_processes();
+                }
                 if due(self.last_startup, Duration::from_secs(10)) {
                     self.startup_items = startup::quick_items();
                     self.last_startup = Some(now);
@@ -296,6 +379,24 @@ impl App {
             }
             Tab::Performance => {
                 self.s.sample_processes();
+            }
+            // The Overview shows a little of everything, each refreshed at its own pace.
+            Tab::Overview => {
+                if !self.frozen || self.s.procs.is_empty() {
+                    self.s.sample_processes();
+                }
+                if due(self.last_services, Duration::from_secs(5)) {
+                    self.services = services::list();
+                    self.last_services = Some(now);
+                }
+                if due(self.last_startup, Duration::from_secs(10)) {
+                    self.startup_items = startup::quick_items();
+                    self.last_startup = Some(now);
+                }
+                if self.tasks_job.is_none() && due(self.last_tasks, Duration::from_secs(60)) {
+                    self.tasks_job = Some(std::thread::spawn(startup::task_items));
+                    self.last_tasks = Some(now);
+                }
             }
         }
         self.poll_jobs();
@@ -502,7 +603,7 @@ impl eframe::App for App {
             self.primed = true;
             ctx.request_repaint_after(interval);
         } else {
-            ctx.request_repaint_after(interval - elapsed);
+            ctx.request_repaint_after(interval.saturating_sub(elapsed));
         }
     }
 
@@ -516,6 +617,46 @@ impl eframe::App for App {
 
 impl App {
     /// Switches tab and makes the next tick run right away so the new view is filled.
+    /// Opens Processes with `pid` selected and shown mid-list. Filters that would hide it are
+    /// cleared, so the selection is always visible.
+    pub fn show_process(&mut self, pid: u32) {
+        self.selected = Some(pid);
+        for f in self.pfilt.iter_mut() {
+            f.clear();
+        }
+        if self.mine_only {
+            let me = std::env::var("USERNAME").unwrap_or_default();
+            let mine = self.s.procs.iter().any(|p| p.pid == pid && p.user.eq_ignore_ascii_case(&me));
+            self.mine_only = mine;
+        }
+        self.set_tab(Tab::Processes);
+        self.rebuild_view();
+        self.center_sel = true;
+        self.center_until = self.now + 1.5;
+    }
+
+    /// Opens on a tab named on the command line, such as `services` or `performance:memory`.
+    pub fn open_at(&mut self, name: &str) {
+        let (tab, section) = name.split_once(':').unwrap_or((name, ""));
+        // `help:performance.md` opens Help on that page.
+        if tab == "help" {
+            self.help_open = true;
+            self.help_topic = crate::help::topic_for_link(section).unwrap_or(0);
+            return;
+        }
+        self.tab = match tab {
+            "overview" => Tab::Overview,
+            "performance" => Tab::Performance,
+            "services" => Tab::Services,
+            "startup" => Tab::Startup,
+            _ => Tab::Processes,
+        };
+        let sections = ["cpu", "memory", "gpu", "disk", "network"];
+        if let Some(i) = sections.iter().position(|s| *s == section) {
+            self.perf_sel = i;
+        }
+    }
+
     pub fn set_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tab = tab;
@@ -525,7 +666,8 @@ impl App {
 
     /// Moves to the next (or previous) tab, wrapping around.
     pub fn step_tab(&mut self, back: bool) {
-        const ORDER: [Tab; 4] = [Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup];
+        const ORDER: [Tab; 5] =
+            [Tab::Overview, Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup];
         let i = ORDER.iter().position(|t| *t == self.tab).unwrap_or(0);
         let n = ORDER.len();
         let next = if back { (i + n - 1) % n } else { (i + 1) % n };

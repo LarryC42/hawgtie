@@ -11,6 +11,7 @@
 
 mod app;
 mod hardware;
+mod help;
 mod icon;
 mod history;
 mod lookup;
@@ -18,6 +19,7 @@ mod mcp;
 mod sampler;
 mod services;
 mod startup;
+mod theme;
 mod ui;
 mod winsys;
 
@@ -36,11 +38,25 @@ fn main() -> eframe::Result {
         std::thread::spawn(mcp::run);
     }
 
+    // Start-up options: --theme light|dark, --tab processes|performance|services|startup
+    // (performance takes a section, as in performance:memory), and --background to open
+    // without taking the keyboard.
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map(|v| v.to_lowercase())
+    };
+    let theme_arg = value("--theme");
+    let tab_arg = value("--tab");
+    let background = args.iter().any(|a| a == "--background");
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("hogtie")
             .with_icon(std::sync::Arc::new(icon::window_icon()))
             .with_decorations(false)
+            .with_active(!background)
             .with_inner_size([1150.0, 720.0])
             .with_min_inner_size([760.0, 420.0]),
         renderer: eframe::Renderer::Glow,
@@ -50,6 +66,18 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "hogtie",
         options,
-        Box::new(|_cc| Ok(Box::new(app::App::new()))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            match theme_arg.as_deref() {
+                Some("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
+                Some("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
+                _ => {}
+            }
+            let mut app = app::App::new();
+            if let Some(tab) = &tab_arg {
+                app.open_at(tab);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

@@ -7,10 +7,12 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TITLE_H: f32 = 38.0;
 
 use crate::app::{ALL_COLS, App, Col, HIST, INTERVALS, LOCKED_COLS, Lookup, PROC_FILTERS, SVC_COLS, Tab};
+use crate::help;
 use crate::history::History;
 use crate::lookup;
 use crate::sampler::ProcRow;
@@ -24,11 +26,12 @@ const GPU_C: Color32 = Color32::from_rgb(0x5f, 0xd8, 0xc8);
 const RX_C: Color32 = Color32::from_rgb(0x4c, 0xc9, 0x8f);
 const TX_C: Color32 = Color32::from_rgb(0xff, 0x9f, 0x43);
 const WARN_C: Color32 = Color32::from_rgb(0xff, 0xa0, 0x30);
+const BAD_C: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 const HOT_C: Color32 = Color32::from_rgb(0xff, 0x55, 0x55);
-const GRID_C: Color32 = Color32::from_rgba_premultiplied(128, 128, 128, 30);
-const ROW_H: f32 = 20.0;
+const GRID_C: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 32);
+const ROW_H: f32 = 22.0;
 /// Height of a table heading with its filter box underneath.
-const HEAD_H: f32 = 46.0;
+const HEAD_H: f32 = 48.0;
 /// Rows moved by PageUp / PageDown in the tables.
 const PAGE: usize = 15;
 
@@ -42,6 +45,16 @@ enum Action {
     Url(String),
     SelectService(String),
     Service(String, Op),
+}
+
+/// What the Startup radial menu does with its entry.
+#[derive(Clone, Copy, PartialEq)]
+pub enum StartPick {
+    Toggle,
+    Start,
+    Stop,
+    Open,
+    Refresh,
 }
 
 /// What the process radial menu does with its process.
@@ -79,6 +92,10 @@ const CTRL_SHIFT: Modifiers = Modifiers {
 /// Takes a key press so no widget sees it. Check combinations with more modifiers first:
 /// `NONE` matches any modifier state.
 fn take(ui: &Ui, mods: Modifiers, key: Key) -> bool {
+    // While Help or About is open, the tab underneath gets no keys.
+    if modal() {
+        return false;
+    }
     ui.input_mut(|i| i.consume_key(mods, key))
 }
 
@@ -94,6 +111,70 @@ fn nav_index(key: Key, cur: usize, n: usize) -> usize {
     }
 }
 
+/// The table body's height in whole rows, and how many rows that is. A row takes its own
+/// height plus the spacing under it, so a body sized this way never cuts a row in half.
+fn list_rows(ui: &Ui) -> (f32, usize) {
+    let gap = ui.spacing().item_spacing.y;
+    let pitch = ROW_H + gap;
+    let free = ui.available_height() - HEAD_H - gap * 2.0;
+    let vis = (free / pitch).floor().max(1.0);
+    (vis * pitch, vis as usize)
+}
+
+/// Rows the mouse wheel asks the selection to move while the pointer is over `area`. The
+/// wheel is taken away from the list, so the list only moves to follow the selection.
+fn wheel_rows(ui: &Ui, area: egui::Rect) -> i64 {
+    if modal() || !ui.rect_contains_pointer(area) {
+        return 0;
+    }
+    let id = ui.ctx().viewport_id().0.with("wheel_rest");
+    let lines: f32 = ui.input_mut(|i| {
+        let mut lines = 0.0;
+        for e in &i.events {
+            if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                lines += match unit {
+                    egui::MouseWheelUnit::Line => delta.y * 3.0,
+                    egui::MouseWheelUnit::Point => delta.y / ROW_H,
+                    egui::MouseWheelUnit::Page => delta.y * PAGE as f32,
+                };
+            }
+        }
+        i.smooth_scroll_delta = Vec2::ZERO;
+        lines
+    });
+    if lines == 0.0 {
+        return 0;
+    }
+    // Touchpads send fractions of a row: keep the remainder for the next frame.
+    let total = ui.ctx().data(|d| d.get_temp::<f32>(id).unwrap_or(0.0)) + lines;
+    let whole = total.trunc();
+    ui.ctx().data_mut(|d| d.insert_temp(id, total - whole));
+    -(whole as i64)
+}
+
+/// The top row after an arrow key or the wheel moves the selection to `new`: the list only scrolls when the
+/// selection would leave it, so the highlight walks to the edge first.
+fn edge_top(new: usize, top: usize, vis: usize) -> usize {
+    let vis = vis.max(1);
+    if new < top {
+        new
+    } else if new >= top + vis {
+        new + 1 - vis
+    } else {
+        top
+    }
+}
+
+/// The top row that puts row `row` in the middle of the list.
+fn center_top(row: usize, vis: usize, n: usize) -> usize {
+    row.saturating_sub(vis / 2).min(n.saturating_sub(vis.max(1)))
+}
+
+/// A wheel step applied to row `cur` of `n`.
+fn step_row(cur: usize, steps: i64, n: usize) -> usize {
+    (cur as i64 + steps).clamp(0, n as i64 - 1) as usize
+}
+
 const NAV_KEYS: [Key; 6] = [
     Key::ArrowUp,
     Key::ArrowDown,
@@ -106,6 +187,9 @@ const NAV_KEYS: [Key; 6] = [
 /// Tab / Shift+Tab cycle the filter boxes of a table; Escape clears them all and focuses the first.
 /// Returns true if the filter text changed.
 fn filter_keys(ui: &Ui, filters: &mut [String], focus: &mut usize, ids: &[Id]) {
+    if modal() {
+        return;
+    }
     let n = filters.len();
     if take(ui, SHIFT, Key::Tab) {
         *focus = (*focus + n - 1) % n;
@@ -140,6 +224,9 @@ fn global_keys(app: &mut App, ui: &Ui) {
     if take(ui, ALT, Key::V) && app.tab == Tab::Performance {
         app.cpu_cores_view = !app.cpu_cores_view;
     }
+    if take(ui, ALT, Key::F) {
+        app.frozen = !app.frozen;
+    }
     if take(ui, ALT, Key::S) {
         app.interval_idx = (app.interval_idx + 1) % INTERVALS.len();
     }
@@ -159,6 +246,8 @@ enum Icon {
     User,
     Summary,
     Grid,
+    Help,
+    Info,
     Cancel,
     Tree,
     Folder,
@@ -173,165 +262,111 @@ enum Icon {
     Continue,
     Restart,
     Link,
+    Freeze,
+    Startup,
+    Power,
+    TabProcesses,
+    TabPerformance,
+    TabServices,
+    TabOverview,
 }
 
-fn stroke_line(p: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
-    p.line_segment([a, b], Stroke::new(1.6, color));
-}
-
-fn stroke_box(p: &egui::Painter, r: egui::Rect, color: Color32) {
-    let (tl, tr, bl, br) = (r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom());
-    stroke_line(p, tl, tr, color);
-    stroke_line(p, tr, br, color);
-    stroke_line(p, br, bl, color);
-    stroke_line(p, bl, tl, color);
-}
-
-/// Hand-drawn 16px-ish glyphs, so the buttons need no icon font.
-fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
-    let r = 6.5;
-    let at = |dx: f32, dy: f32| Pos2::new(c.x + dx, c.y + dy);
+/// An icon's glyph in the Phosphor icon font, and the colour of its filled layer.
+fn icon_art(icon: Icon) -> (&'static str, Color32) {
+    use egui_phosphor::regular as ph;
+    const BLUE: Color32 = Color32::from_rgb(0x4c, 0x8d, 0xff);
+    const GREEN: Color32 = Color32::from_rgb(0x3f, 0xc9, 0x7e);
+    const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+    const AMBER: Color32 = Color32::from_rgb(0xf2, 0xb1, 0x3c);
+    const VIOLET: Color32 = Color32::from_rgb(0xa9, 0x7b, 0xff);
+    const TEAL: Color32 = Color32::from_rgb(0x35, 0xc4, 0xc4);
+    const ICE: Color32 = Color32::from_rgb(0x7c, 0xd4, 0xff);
     match icon {
-        Icon::Plus => {
-            stroke_line(p, at(-r, 0.0), at(r, 0.0), color);
-            stroke_line(p, at(0.0, -r), at(0.0, r), color);
-        }
-        Icon::Columns => {
-            stroke_box(p, egui::Rect::from_center_size(c, Vec2::splat(2.0 * r)), color);
-            stroke_line(p, at(-r / 3.0, -r), at(-r / 3.0, r), color);
-            stroke_line(p, at(r / 3.0, -r), at(r / 3.0, r), color);
-        }
-        Icon::All => {
-            for dy in [-r * 0.6, 0.0, r * 0.6] {
-                stroke_line(p, at(-r, dy), at(r, dy), color);
-            }
-        }
-        Icon::User => {
-            p.circle_stroke(at(0.0, -r * 0.45), r * 0.45, Stroke::new(1.6, color));
-            let pts: Vec<Pos2> = (0..=12)
-                .map(|k| {
-                    let a = std::f32::consts::PI + std::f32::consts::PI * k as f32 / 12.0;
-                    at(r * 0.8 * a.cos(), r * 0.9 + r * 0.8 * a.sin())
-                })
-                .collect();
-            p.add(Shape::line(pts, Stroke::new(1.6, color)));
-        }
-        Icon::Summary => {
-            let pts = vec![at(-r, r * 0.3), at(-r * 0.4, -r * 0.2), at(r * 0.2, r * 0.5), at(r, -r)];
-            p.add(Shape::line(pts, Stroke::new(1.6, color)));
-        }
-        Icon::Grid => {
-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let centre = at(dx * r * 0.5, dy * r * 0.5);
-                stroke_box(p, egui::Rect::from_center_size(centre, Vec2::splat(r * 0.9)), color);
-            }
-        }
-        Icon::Cancel => {
-            p.circle_stroke(c, r, Stroke::new(1.6, color));
-            let k = r * 0.55;
-            stroke_line(p, at(-k, -k), at(k, k), color);
-            stroke_line(p, at(-k, k), at(k, -k), color);
-        }
-        Icon::Tree => {
-            let s = egui::Rect::from_center_size(at(0.0, -r * 0.6), Vec2::splat(4.5));
-            stroke_box(p, s, color);
-            let a = egui::Rect::from_center_size(at(-r * 0.7, r * 0.7), Vec2::splat(4.5));
-            let b = egui::Rect::from_center_size(at(r * 0.7, r * 0.7), Vec2::splat(4.5));
-            stroke_box(p, a, color);
-            stroke_box(p, b, color);
-            stroke_line(p, at(0.0, -r * 0.35), at(0.0, 0.0), color);
-            stroke_line(p, at(-r * 0.7, 0.0), at(r * 0.7, 0.0), color);
-            stroke_line(p, at(-r * 0.7, 0.0), at(-r * 0.7, r * 0.45), color);
-            stroke_line(p, at(r * 0.7, 0.0), at(r * 0.7, r * 0.45), color);
-        }
-        Icon::Folder => {
-            let body = egui::Rect::from_min_max(at(-r, -r * 0.4), at(r, r));
-            stroke_box(p, body, color);
-            stroke_line(p, at(-r, -r * 0.4), at(-r * 0.3, -r * 0.4), color);
-            stroke_line(p, at(-r * 0.3, -r * 0.4), at(-r * 0.1, -r * 0.8), color);
-            stroke_line(p, at(-r * 0.1, -r * 0.8), at(-r, -r * 0.8), color);
-        }
-        Icon::Copy => {
-            let a = egui::Rect::from_min_max(at(-r, -r), at(r * 0.4, r * 0.4));
-            let b = egui::Rect::from_min_max(at(-r * 0.4, -r * 0.4), at(r, r));
-            stroke_box(p, a, color);
-            stroke_box(p, b, color);
-        }
-        Icon::Terminal => {
-            stroke_line(p, at(-r, -r * 0.6), at(-r * 0.2, 0.0), color);
-            stroke_line(p, at(-r * 0.2, 0.0), at(-r, r * 0.6), color);
-            stroke_line(p, at(0.0, r * 0.7), at(r, r * 0.7), color);
-        }
-        Icon::Shield => {
-            let pts = vec![
-                at(-r * 0.8, -r),
-                at(r * 0.8, -r),
-                at(r * 0.8, 0.0),
-                at(0.0, r),
-                at(-r * 0.8, 0.0),
-            ];
-            p.add(Shape::closed_line(pts, Stroke::new(1.6, color)));
-        }
-        Icon::Hash => {
-            stroke_line(p, at(-r * 0.3, -r), at(-r * 0.5, r), color);
-            stroke_line(p, at(r * 0.5, -r), at(r * 0.3, r), color);
-            stroke_line(p, at(-r, -r * 0.3), at(r, -r * 0.3), color);
-            stroke_line(p, at(-r, r * 0.3), at(r, r * 0.3), color);
-        }
-        Icon::Search => {
-            p.circle_stroke(at(-r * 0.25, -r * 0.25), r * 0.7, Stroke::new(1.6, color));
-            stroke_line(p, at(r * 0.3, r * 0.3), at(r, r), color);
-        }
-        Icon::Play | Icon::Continue => {
-            let pts = vec![at(-r * 0.7, -r), at(r, 0.0), at(-r * 0.7, r)];
-            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-            if matches!(icon, Icon::Continue) {
-                stroke_line(p, at(r * 0.85, -r), at(r * 0.85, r), color);
-            }
-        }
-        Icon::Stop => {
-            p.rect_filled(egui::Rect::from_center_size(c, Vec2::splat(r * 1.6)), 1.0, color);
-        }
-        Icon::Pause => {
-            p.rect_filled(
-                egui::Rect::from_min_max(at(-r * 0.7, -r), at(-r * 0.2, r)),
-                1.0,
-                color,
-            );
-            p.rect_filled(
-                egui::Rect::from_min_max(at(r * 0.2, -r), at(r * 0.7, r)),
-                1.0,
-                color,
-            );
-        }
-        Icon::Restart => {
-            let pts: Vec<Pos2> = (0..=28)
-                .map(|k| {
-                    let a = (k as f32 / 28.0) * std::f32::consts::TAU * 0.85 + 0.3;
-                    at(r * a.cos(), r * a.sin())
-                })
-                .collect();
-            let end = *pts.last().unwrap_or(&c);
-            p.add(Shape::line(pts, Stroke::new(1.6, color)));
-            stroke_line(p, end, at(end.x - c.x + 3.0, end.y - c.y - 3.0), color);
-        }
-        Icon::Link => {
-            stroke_box(p, egui::Rect::from_min_max(at(-r, -r * 0.6), at(r * 0.4, r)), color);
-            stroke_line(p, at(-r * 0.2, r * 0.2), at(r, -r), color);
-            stroke_line(p, at(r * 0.2, -r), at(r, -r), color);
-            stroke_line(p, at(r, -r), at(r, -r * 0.2), color);
-        }
+        Icon::Plus => (ph::PLUS_CIRCLE, GREEN),
+        Icon::Columns => (ph::TABLE, BLUE),
+        Icon::All => (ph::USERS_THREE, VIOLET),
+        Icon::User => (ph::USER_CIRCLE, VIOLET),
+        Icon::Summary => (ph::CHART_LINE, BLUE),
+        Icon::Grid => (ph::SQUARES_FOUR, BLUE),
+        Icon::Help => (ph::QUESTION, BLUE),
+        Icon::Info => (ph::INFO, VIOLET),
+        Icon::Cancel => (ph::X_CIRCLE, RED),
+        Icon::Tree => (ph::TREE_STRUCTURE, RED),
+        Icon::Folder => (ph::FOLDER_OPEN, AMBER),
+        Icon::Copy => (ph::COPY, TEAL),
+        Icon::Terminal => (ph::TERMINAL_WINDOW, TEAL),
+        Icon::Shield => (ph::SHIELD_CHECK, GREEN),
+        Icon::Hash => (ph::FINGERPRINT, AMBER),
+        Icon::Search => (ph::MAGNIFYING_GLASS, BLUE),
+        Icon::Play => (ph::PLAY, GREEN),
+        Icon::Stop => (ph::STOP, RED),
+        Icon::Pause => (ph::PAUSE, AMBER),
+        Icon::Continue => (ph::SKIP_FORWARD, GREEN),
+        Icon::Restart => (ph::ARROWS_CLOCKWISE, BLUE),
+        Icon::Link => (ph::ARROW_SQUARE_OUT, BLUE),
+        Icon::Freeze => (ph::SNOWFLAKE, ICE),
+        Icon::Startup => (ph::ROCKET_LAUNCH, GREEN),
+        Icon::Power => (ph::POWER, AMBER),
+        Icon::TabProcesses => (ph::CPU, BLUE),
+        Icon::TabPerformance => (ph::PULSE, VIOLET),
+        Icon::TabServices => (ph::GEAR_SIX, AMBER),
+        Icon::TabOverview => (ph::PLANET, TEAL),
     }
 }
 
-/// A 26px button that shows whether it is on (filled background).
+/// Draws an icon in two layers: a soft filled shape in the icon's own colour, and a crisp
+/// outline over it in `color`.
+fn draw_icon_sized(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32, size: f32) {
+    let (glyph, tint) = icon_art(icon);
+    // A greyed-out icon keeps its shape but loses most of its colour.
+    let strength = if color.a() < 255 || color == Color32::GRAY { 0.25 } else { 0.55 };
+    let fill = FontId::new(size, egui::FontFamily::Name("ph-fill".into()));
+    let line = FontId::new(size, egui::FontFamily::Name("ph".into()));
+    p.text(c, Align2::CENTER_CENTER, glyph, fill, tint.gamma_multiply(strength));
+    p.text(c, Align2::CENTER_CENTER, glyph, line, color);
+}
+
+fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
+    draw_icon_sized(p, c, icon, color, 19.0);
+}
+
+/// A tab in the title bar: its picture, then its name. True when clicked.
+fn tab_button(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> bool {
+    let font = FontId::proportional(13.5);
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)).size().x;
+    let size = Vec2::new(10.0 + 20.0 + 6.0 + text_w + 12.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let v = ui.visuals();
+    let color = if on {
+        v.selection.stroke.color
+    } else {
+        ui.style().interact(&resp).fg_stroke.color
+    };
+    if on {
+        ui.painter().rect_filled(rect, 8.0, v.selection.bg_fill);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let icon_c = Pos2::new(rect.left() + 10.0 + 10.0, rect.center().y);
+    draw_icon_sized(ui.painter(), icon_c, icon, color, 19.0);
+    ui.painter().text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+    resp.on_hover_text("Shortcut: F6 / Shift+F6 change tab").clicked()
+}
+
+/// A 30px button that shows whether it is on (filled background).
 fn icon_toggle(ui: &mut Ui, icon: Icon, tip: &str, keys: &str, on: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let color = ui.style().interact(&resp).fg_stroke.color;
     if on {
-        ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+        ui.painter().rect_filled(rect, 7.0, ui.visuals().selection.bg_fill);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, 7.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     draw_icon(ui.painter(), rect.center(), icon, color);
     resp.on_hover_ui(|ui| {
@@ -341,10 +376,10 @@ fn icon_toggle(ui: &mut Ui, icon: Icon, tip: &str, keys: &str, on: bool) -> bool
     .clicked()
 }
 
-/// A 26px icon button. The hover text says what it does and its shortcut. The hover text says what it does and its shortcut.
+/// A 30px icon button. The hover text says what it does and its shortcut.
 fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, keys: &str, enabled: bool) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
     let color = if enabled {
         ui.style().interact(&resp).fg_stroke.color
     } else {
@@ -352,7 +387,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, keys: &str, enabled: bool) ->
     };
     if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
         ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            .rect_filled(rect, 7.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     draw_icon(ui.painter(), rect.center(), icon, color);
     let resp = resp.on_hover_ui(|ui| {
@@ -369,6 +404,13 @@ fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, keys: &str, enabled: bool) ->
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let mut actions = Vec::new();
+    load_icon(app, &ctx);
+    app.now = ctx.input(|i| i.time);
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        app.help_open = !app.help_open;
+        app.help_focus = app.help_open;
+    }
+    MODAL.store(app.help_open || app.about_open, Ordering::Relaxed);
     global_keys(app, ui);
 
     let mut chrome = std::mem::take(&mut app.chrome);
@@ -390,6 +432,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
 
     egui::CentralPanel::default().show(ui, |ui| match app.tab {
+        Tab::Overview => overview(app, ui, &mut actions),
         Tab::Processes => actions.extend(processes(app, ui)),
         Tab::Performance => performance(app, ui),
         Tab::Services => actions.extend(services_tab(app, ui)),
@@ -397,6 +440,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     });
 
     about_window(app, &ctx);
+    help_window(app, &ctx);
     for a in actions {
         apply(app, a, &ctx);
     }
@@ -407,20 +451,20 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 fn title_bar(app: &mut App, ui: &mut Ui) {
     let mut chrome = std::mem::take(&mut app.chrome);
     kit_shell::frame::title_bar(ui, TITLE_H, &mut chrome, |ui, _| {
-        ui.strong("hogtie");
+        if let Some(img) = icon_image(app, 20.0) {
+            ui.add(img);
+        }
+        ui.label(RichText::new("hogtie").strong().size(15.0));
         ui.add_space(10.0);
         let mut tab = app.tab;
-        for (t, label) in [
-            (Tab::Processes, "Processes"),
-            (Tab::Performance, "Performance"),
-            (Tab::Services, "Services"),
-            (Tab::Startup, "Startup"),
+        for (t, icon, label) in [
+            (Tab::Overview, Icon::TabOverview, "Overview"),
+            (Tab::Processes, Icon::TabProcesses, "Processes"),
+            (Tab::Performance, Icon::TabPerformance, "Performance"),
+            (Tab::Services, Icon::TabServices, "Services"),
+            (Tab::Startup, Icon::Startup, "Startup"),
         ] {
-            if ui
-                .selectable_label(tab == t, label)
-                .on_hover_text("Shortcut: F6 / Shift+F6 change tab")
-                .clicked()
-            {
+            if tab_button(ui, icon, label, tab == t) {
                 tab = t;
             }
         }
@@ -437,7 +481,11 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
             .on_hover_text("Shortcut: Alt+S cycles the update speed");
         ui.label("Update speed");
         ui.add_space(12.0);
-        if ui.button("About").clicked() {
+        if icon_button(ui, Icon::Help, "Help: reference and tutorials", "F1", true) {
+            app.help_open = !app.help_open;
+            app.help_focus = app.help_open;
+        }
+        if icon_button(ui, Icon::Info, "About hogtie", "", true) {
             app.about_open = true;
         }
     });
@@ -446,7 +494,10 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
 
 fn apply(app: &mut App, action: Action, ctx: &egui::Context) {
     match action {
-        Action::Select(pid) => app.selected = Some(pid),
+        Action::Select(pid) => {
+            app.selected = Some(pid);
+            app.center_sel = false;
+        }
         Action::EndTask(pid, tree) => {
             app.msg = app.s.kill(pid, tree);
             app.view_dirty = true;
@@ -508,7 +559,8 @@ fn footer(app: &App, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!(
-                    "This monitor: {:.1}% CPU · {}",
+                    "{}hogtie: {:.1}% CPU · {}",
+                    if app.frozen { "FROZEN (Alt+F resumes) · " } else { "" },
                     s.self_cpu,
                     fmt_bytes(s.self_mem)
                 ))
@@ -685,18 +737,8 @@ fn process_keys(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             app.selected = Some(app.s.procs[app.view[new].0].pid);
             // Keep the selection in the same screen slot; the list moves instead. Only when the
             // list runs out (its ends) does the selection itself move on screen.
-            let vis = app.table_vis.max(1);
-            let top = app.table_top;
-            let top_max = n.saturating_sub(vis);
-            let slot = cur.saturating_sub(top);
-            let mut new_top = new.saturating_sub(slot).min(top_max);
-            if new < new_top {
-                new_top = new;
-            }
-            if new >= new_top + vis {
-                new_top = new + 1 - vis;
-            }
-            app.scroll_req = Some(new_top);
+            app.scroll_req = Some(edge_top(new, app.table_top, app.table_vis));
+            app.center_sel = false;
             break;
         }
     }
@@ -705,7 +747,7 @@ fn process_keys(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     let mut actions = Vec::new();
 
-    if !app.show_columns && app.new_proc.is_none() {
+    if !app.show_columns && app.new_proc.is_none() && !modal() {
         process_keys(app, ui, &mut actions);
     }
     if app.show_columns {
@@ -714,7 +756,7 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     if app.new_proc.is_some() {
         new_process_dialog(app, ui);
     }
-    let dialog_open = app.show_columns || app.new_proc.is_some();
+    let dialog_open = app.show_columns || app.new_proc.is_some() || modal();
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -729,6 +771,14 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
         if icon_toggle(ui, icon, tip, "Alt+M", app.mine_only) {
             app.mine_only = !app.mine_only;
             app.view_dirty = true;
+        }
+        let tip = if app.frozen {
+            "Frozen: the list is not updating. Click to resume"
+        } else {
+            "Freeze: stop updating, so nothing moves while you read"
+        };
+        if icon_toggle(ui, Icon::Freeze, tip, "Alt+F", app.frozen) {
+            app.frozen = !app.frozen;
         }
         if icon_button(ui, Icon::Columns, "Columns", "Alt+C", true) {
             app.show_columns = !app.show_columns;
@@ -776,6 +826,41 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
         .chain(app.startup_tasks.iter())
         .filter_map(|s| pid_for_command(&app.s.procs, &s.command))
         .collect();
+    // The wheel moves the selection, exactly as the arrow keys do.
+    let gap = ui.spacing().item_spacing.y;
+    let (body_h, vis) = list_rows(ui);
+    app.table_vis = vis;
+    let steps = if dialog_open { 0 } else { wheel_rows(ui, ui.available_rect_before_wrap()) };
+    let n = app.view.len();
+    let cur = app
+        .selected
+        .and_then(|p| app.view.iter().position(|&(i, _)| app.s.procs[i].pid == p));
+    if steps != 0 && n > 0 {
+        let cur = cur.unwrap_or(0);
+        let new = step_row(cur, steps, n);
+        app.selected = Some(app.s.procs[app.view[new].0].pid);
+        app.scroll_req = Some(edge_top(new, app.table_top, vis));
+    }
+    // Arriving from another tab: show the chosen process in the middle of the list.
+    // It holds for a moment, because a fresh sample can reorder the list right after the jump.
+    if steps != 0 || ui.input(|i| i.time) > app.center_until {
+        app.center_sel = false;
+    }
+    let cur = app
+        .selected
+        .and_then(|p| app.view.iter().position(|&(i, _)| app.s.procs[i].pid == p));
+    // While the scroll bar is dragged the list moves freely and the selection follows it.
+    let dragging = ui.input(|i| i.pointer.any_down());
+    if let Some(cur) = cur {
+        if app.center_sel {
+            app.scroll_req = Some(center_top(cur, vis, n));
+        } else if app.scroll_req.is_none() && !dragging {
+            // The list changes under the selection as programs start and stop: hold the
+            // selection in its screen slot and let the rows around it move.
+            let slot = app.table_slot.min(vis - 1);
+            app.scroll_req = Some(cur.saturating_sub(slot).min(n.saturating_sub(vis)));
+        }
+    }
     let view = &app.view;
     let procs = &app.s.procs;
     let selected_pid = app.selected;
@@ -783,18 +868,15 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     let (sort, desc) = (app.sort, app.sort_desc);
     let scroll_to = app.scroll_req.take();
     let mut first_row: Option<usize> = None;
-    let mut visible_rows = 0usize;
+    let mut clicked_row: Option<usize> = None;
 
-    // Whole rows only: the body is a multiple of the row height, so no row is cut off at the
-    // bottom edge of the panel.
-    let body_h = ((ui.available_height() - HEAD_H) / ROW_H).floor().max(1.0) * ROW_H;
     let mut tb = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
         .max_scroll_height(body_h);
     if let Some(r) = scroll_to {
-        tb = tb.scroll_to_row(r, Some(egui::Align::TOP));
+        tb = tb.vertical_scroll_offset(r as f32 * (ROW_H + gap));
     }
     for (i, c) in shown.iter().enumerate() {
         let w = col_spec(*c).1;
@@ -825,7 +907,6 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             if first_row.is_none() {
                 first_row = Some(row.index());
             }
-            visible_rows += 1;
             let (pi, depth) = view[row.index()];
             let p: &ProcRow = &procs[pi];
             row.set_selected(selected_pid == Some(p.pid));
@@ -836,6 +917,7 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             let resp = row.response();
             if resp.clicked() || resp.secondary_clicked() {
                 actions.push(Action::Select(p.pid));
+                clicked_row = Some(row.index());
             }
             if resp.secondary_clicked() {
                 menu_pid = Some(p.pid);
@@ -892,19 +974,22 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     if let Some(t) = first_row {
         app.table_top = t;
     }
-    // Rows that are fully on screen: the last one drawn may be cut off by the panel edge.
-    app.table_vis = visible_rows.saturating_sub(1).max(1);
 
-    // Keep the selection on screen. If a wheel scroll moved it out of view, it moves to the
-    // nearest row still shown. Skipped on the frame a key moved it, which has its own scroll.
-    if scroll_to.is_none() && !view.is_empty() {
-        let top = app.table_top;
+    // Keep the selection on screen: after a scroll-bar drag it moves to the nearest row shown.
+    if !view.is_empty() {
+        let top = scroll_to.unwrap_or(app.table_top);
+        app.table_top = top;
         let last = (top + app.table_vis - 1).min(view.len() - 1).max(top);
         if let Some(cur) = selected_pid.and_then(|p| view.iter().position(|&(i, _)| procs[i].pid == p)) {
             let target = cur.clamp(top, last);
-            if target != cur {
+            if target != cur && dragging {
                 app.selected = Some(procs[view[target].0].pid);
             }
+            app.table_slot = target - top;
+        }
+        // A clicked row stays exactly where it is: it becomes the slot the list is held to.
+        if let Some(i) = clicked_row {
+            app.table_slot = i.saturating_sub(top);
         }
     }
 
@@ -1047,7 +1132,9 @@ fn proc_cell(ui: &mut Ui, c: Col, p: &ProcRow, depth: u16, uptime: u64, startup:
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 12.0);
                 if startup {
-                    ui.label(RichText::new("startup").small().color(RX_C));
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    draw_icon_sized(ui.painter(), r.center(), Icon::Startup, RX_C, 15.0);
+                    resp.on_hover_text("Starts by itself when you sign in");
                 }
                 let tip = if p.cmd.is_empty() {
                     p.name.as_str()
@@ -1239,7 +1326,7 @@ fn details(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 (
                     "Disk I/O",
                     format!(
-                        "{}/s · {} total",
+                        "{} · {} total",
                         fmt_rate(p.disk_read + p.disk_write),
                         fmt_bytes(p.total_read + p.total_written)
                     ),
@@ -1411,7 +1498,7 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     });
 
     // Arrow keys move the selection from any filter box.
-    let mut moved: Option<usize> = None;
+    let mut moved: Option<(usize, usize)> = None;
     for key in NAV_KEYS {
         if take(ui, NONE, key) && !rows.is_empty() {
             let cur = sel
@@ -1420,10 +1507,27 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
                 .unwrap_or(0);
             let new = nav_index(key, cur, rows.len());
             app.svc_sel = Some(rows[new].name.clone());
-            moved = Some(new);
+            moved = Some((cur, new));
             break;
         }
     }
+    let gap = ui.spacing().item_spacing.y;
+    let (body_h, vis) = list_rows(ui);
+    let steps = wheel_rows(ui, ui.available_rect_before_wrap());
+    if steps != 0 && !rows.is_empty() {
+        let cur = app
+            .svc_sel
+            .as_ref()
+            .and_then(|n| rows.iter().position(|s| &s.name == n))
+            .unwrap_or(0);
+        let new = step_row(cur, steps, rows.len());
+        app.svc_sel = Some(rows[new].name.clone());
+        moved = Some((cur, new));
+    }
+    let scroll_to = moved.map(|(_, new)| edge_top(new, app.svc_top, vis));
+    let enter = take(ui, NONE, Key::Enter);
+    let mut open_pid: Option<u32> = None;
+    let mut first_row: Option<usize> = None;
 
     // One service is always selected while any is shown.
     let still_shown = app
@@ -1444,9 +1548,10 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     let mut tb = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
-        .sense(Sense::click());
-    if let Some(r) = moved {
-        tb = tb.scroll_to_row(r, None);
+        .sense(Sense::click())
+        .max_scroll_height(body_h);
+    if let Some(r) = scroll_to {
+        tb = tb.vertical_scroll_offset(r as f32 * (ROW_H + gap));
     }
     for (i, w) in SVC_WIDTHS.iter().enumerate() {
         tb = tb.column(if i + 1 == SVC_WIDTHS.len() {
@@ -1471,6 +1576,9 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     })
     .body(|body| {
         body.rows(ROW_H, rows.len(), |mut row| {
+            if first_row.is_none() {
+                first_row = Some(row.index());
+            }
             let s = rows[row.index()];
             row.set_selected(sel.as_deref() == Some(s.name.as_str()));
             for i in 0..7 {
@@ -1488,8 +1596,33 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             if resp.secondary_clicked() {
                 menu_at = Some(s.name.clone());
             }
+            if resp.double_clicked() && s.pid != 0 {
+                open_pid = Some(s.pid);
+            }
         });
     });
+
+    if let Some(t) = first_row {
+        app.svc_top = t;
+    }
+    // Dragging the scroll bar must not hide the selection: it moves to the nearest row shown.
+    if scroll_to.is_none() && !rows.is_empty() {
+        let top = app.svc_top;
+        let last = (top + vis - 1).min(rows.len() - 1).max(top);
+        if let Some(cur) = sel.as_ref().and_then(|n| rows.iter().position(|s| &s.name == n)) {
+            let target = cur.clamp(top, last);
+            if target != cur {
+                app.svc_sel = Some(rows[target].name.clone());
+            }
+        }
+    }
+    // Enter or a double-click opens the process a running service lives in.
+    if enter && let Some(s) = sel.as_ref().and_then(|n| rows.iter().find(|s| &s.name == n)) && s.pid != 0 {
+        open_pid = Some(s.pid);
+    }
+    if let Some(pid) = open_pid {
+        app.show_process(pid);
+    }
 
     // Right-click radial menu with the service actions.
     if let Some(n) = menu_at {
@@ -1516,7 +1649,7 @@ fn services_tab(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             None => {}
         }
     }
-    if !any_focus {
+    if !any_focus && !modal() {
         ui.ctx().memory_mut(|m| m.request_focus(ids[focus]));
     }
     if new_locals != filters_before {
@@ -1616,9 +1749,19 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
     let switchable = sel_item
         .as_ref()
         .is_some_and(|s| SWITCHABLE.contains(&s.source));
-    let mut toggle = take(ui, CTRL_SHIFT, Key::E) && switchable;
-    let mut start = take(ui, CTRL_SHIFT, Key::S) && sel_item.is_some() && running.is_none();
-    let mut stop = take(ui, CTRL_SHIFT, Key::X) && running.is_some();
+    if take(ui, NONE, Key::F5) {
+        app.reload_startup();
+    }
+    // What the right-click menu picked last frame is carried out here, with the toolbar's.
+    let picked = app.startup_do.take();
+    if picked == Some(StartPick::Refresh) {
+        app.reload_startup();
+    }
+    let mut toggle = (take(ui, CTRL_SHIFT, Key::E) || picked == Some(StartPick::Toggle)) && switchable;
+    let mut start = (take(ui, CTRL_SHIFT, Key::S) || picked == Some(StartPick::Start))
+        && sel_item.is_some()
+        && running.is_none();
+    let mut stop = (take(ui, CTRL_SHIFT, Key::X) || picked == Some(StartPick::Stop)) && running.is_some();
     ui.horizontal(|ui| {
         if icon_button(ui, Icon::Restart, "Refresh", "F5", true) {
             app.reload_startup();
@@ -1627,7 +1770,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
         let on = sel_item.as_ref().is_some_and(|s| s.enabled);
         toggle |= icon_button(
             ui,
-            Icon::Shield,
+            Icon::Power,
             if on {
                 "Disable at sign-in"
             } else {
@@ -1722,18 +1865,30 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
     // Selection: arrows move it, Enter or double-click opens the running program's process.
     let keyof = |s: &StartupItem| format!("{}|{}", s.name, s.command);
     let enter = take(ui, NONE, Key::Enter);
-    let mut cur_idx = app
+    let cur_idx = app
         .startup_sel
         .as_ref()
         .and_then(|k| rows.iter().position(|(s, _)| &keyof(s) == k))
         .unwrap_or(0);
+    let mut moved: Option<(usize, usize)> = None;
     for key in NAV_KEYS {
         if take(ui, NONE, key) && !rows.is_empty() {
-            cur_idx = nav_index(key, cur_idx, rows.len());
-            app.startup_sel = Some(keyof(rows[cur_idx].0));
+            let new = nav_index(key, cur_idx, rows.len());
+            moved = Some((cur_idx, new));
             break;
         }
     }
+    let gap = ui.spacing().item_spacing.y;
+    let (body_h, vis) = list_rows(ui);
+    let steps = wheel_rows(ui, ui.available_rect_before_wrap());
+    if steps != 0 && !rows.is_empty() {
+        moved = Some((cur_idx, step_row(cur_idx, steps, rows.len())));
+    }
+    if let Some((_, new)) = moved {
+        app.startup_sel = Some(keyof(rows[new].0));
+    }
+    let scroll_to = moved.map(|(_, new)| edge_top(new, app.startup_top, vis));
+    let mut first_row: Option<usize> = None;
     if app
         .startup_sel
         .as_ref()
@@ -1749,13 +1904,19 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
         .collect();
     let mut pick: Option<String> = None;
     let mut dbl: Option<usize> = None;
+    let mut menu_row: Option<usize> = None;
+    let ptr = ui.ctx().input(|i| i.pointer.latest_pos());
 
     let mut new_locals = filters.clone();
     let mut any_focus = false;
     let mut tb = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
-        .sense(Sense::click());
+        .sense(Sense::click())
+        .max_scroll_height(body_h);
+    if let Some(r) = scroll_to {
+        tb = tb.vertical_scroll_offset(r as f32 * (ROW_H + gap));
+    }
     for (i, (_, w)) in STARTUP_COLS.iter().enumerate() {
         tb = tb.column(if i + 1 == STARTUP_COLS.len() {
             Column::remainder().at_least(*w).clip(true)
@@ -1778,6 +1939,9 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
     .body(|body| {
         body.rows(ROW_H, rows.len(), |mut row| {
             let i = row.index();
+            if first_row.is_none() {
+                first_row = Some(i);
+            }
             let (s, st) = rows[i];
             row.set_selected(sel.as_deref() == Some(keyof(s).as_str()));
             row.col(|ui| cell(ui, s.name.as_str()));
@@ -1794,8 +1958,11 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
             row.col(|ui| cell(ui, s.scope));
             row.col(|ui| cell(ui, s.command.as_str()));
             let resp = row.response();
-            if resp.clicked() {
+            if resp.clicked() || resp.secondary_clicked() {
                 pick = Some(keyof(s));
+            }
+            if resp.secondary_clicked() {
+                menu_row = Some(i);
             }
             if resp.double_clicked() {
                 dbl = Some(i);
@@ -1803,18 +1970,76 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
         });
     });
 
+    if let Some(t) = first_row {
+        app.startup_top = t;
+    }
+    if scroll_to.is_none() && !rows.is_empty() && let Some(cur) = sel_idx {
+        let top = app.startup_top;
+        let last = (top + vis - 1).min(rows.len() - 1).max(top);
+        let target = cur.clamp(top, last);
+        if target != cur {
+            app.startup_sel = Some(keyof(rows[target].0));
+        }
+    }
     if let Some(k) = pick {
         app.startup_sel = Some(k);
+    }
+    // Right-click radial menu for the entry under the pointer.
+    if let Some(i) = menu_row {
+        app.startup_menu = Some((ptr.unwrap_or(Pos2::ZERO), i));
+    }
+    if let Some((at, i)) = app.startup_menu {
+        match rows.get(i) {
+            None => app.startup_menu = None,
+            Some((item, _)) => {
+                use kit_shell::radial::Item;
+                let live = row_pids[i].is_some();
+                let can_switch = SWITCHABLE.contains(&item.source);
+                let no = |ok: bool, why: &str| if ok { None } else { Some(why.to_string()) };
+                let items: Vec<Item<Icon, StartPick>> = vec![
+                    Item::new(
+                        Icon::Power,
+                        if item.enabled {
+                            "Disable at sign-in   (Ctrl+Shift+E)"
+                        } else {
+                            "Enable at sign-in   (Ctrl+Shift+E)"
+                        },
+                        StartPick::Toggle,
+                    )
+                    .disabled(no(can_switch, "This kind of entry has no switch here")),
+                    Item::new(Icon::Play, "Start now   (Ctrl+Shift+S)", StartPick::Start)
+                        .disabled(no(!live, "Already running")),
+                    Item::new(Icon::Stop, "Stop now   (Ctrl+Shift+X)", StartPick::Stop)
+                        .disabled(no(live, "Not running")),
+                    Item::new(Icon::Link, "Show its process   (Enter)", StartPick::Open)
+                        .disabled(no(live, "Not running")),
+                    Item::new(Icon::Restart, "Refresh the list   (F5)", StartPick::Refresh),
+                ];
+                let ctx = ui.ctx().clone();
+                match kit_shell::radial::show(&ctx, at, None, items, Vec::new(), Vec::new(), |p, icon, rect, color| {
+                    draw_icon(p, rect.center(), *icon, color)
+                }) {
+                    Some(kit_shell::radial::Outcome::Picked(StartPick::Open)) => {
+                        app.startup_menu = None;
+                        dbl = Some(i);
+                    }
+                    Some(kit_shell::radial::Outcome::Picked(p)) => {
+                        app.startup_menu = None;
+                        app.startup_do = Some(p);
+                    }
+                    Some(kit_shell::radial::Outcome::Close) => app.startup_menu = None,
+                    None => {}
+                }
+            }
+        }
     }
     // Open the process for a running entry; stopped entries have nothing to show.
     if let Some(i) = dbl.or(if enter { sel_idx } else { None })
         && let Some(pid) = row_pids[i]
     {
-        app.selected = Some(pid);
-        app.set_tab(Tab::Processes);
-        app.view_dirty = true;
+        app.show_process(pid);
     }
-    if !any_focus {
+    if !any_focus && !modal() {
         ui.ctx().memory_mut(|m| m.request_focus(ids[focus]));
     }
     if new_locals != before {
@@ -1870,7 +2095,7 @@ fn section_summary(app: &App, i: usize) -> (String, Vec<(&History, Color32)>, f3
             100.0,
         ),
         3 => (
-            format!("{}/s read + write", fmt_rate(s.disk_bps)),
+            format!("{} read + write", fmt_rate(s.disk_bps)),
             vec![(&app.h_disk, DISK_C)],
             app.h_disk.max().max(1024.0 * 1024.0),
         ),
@@ -1946,7 +2171,16 @@ fn performance(app: &mut App, ui: &mut Ui) {
             per_core_grid(app, ui, w, ui.available_height());
         } else {
             let h = (ui.available_height() * 0.5).max(160.0);
-            graph(ui, Vec2::new(w, h), &series, max);
+            let step = INTERVALS[app.interval_idx].1 as f32 / 1000.0;
+            let mem_total = app.s.mem_total as f64;
+            match i {
+                // Memory is tracked as a share of the total; the axis shows it in bytes.
+                1 => chart(ui, Vec2::new(w, h), &series, 100.0, step, &|v| {
+                    fmt_bytes((v as f64 / 100.0 * mem_total) as u64)
+                }),
+                3 | 4 => chart(ui, Vec2::new(w, h), &series, nice_ceil(max), step, &|v| fmt_rate(v as f64)),
+                _ => chart(ui, Vec2::new(w, h), &series, 100.0, step, &|v| format!("{v:.0}%")),
+            }
             ui.add_space(8.0);
             let mut open_pid = None;
             egui::ScrollArea::vertical()
@@ -1968,9 +2202,7 @@ fn performance(app: &mut App, ui: &mut Ui) {
                 });
             // A click on a memory segment opens that program in the Processes tab.
             if let Some(pid) = open_pid {
-                app.selected = Some(pid);
-                app.set_tab(Tab::Processes);
-                app.view_dirty = true;
+                app.show_process(pid);
             }
         }
     });
@@ -2280,7 +2512,10 @@ fn section_details(app: &App, ui: &mut Ui, i: usize) {
                         String::new()
                     }
                 ));
-                graph(ui, Vec2::new(w, 90.0), &[(&h.rx, RX_C), (&h.tx, TX_C)], max);
+                let step = INTERVALS[app.interval_idx].1 as f32 / 1000.0;
+                chart(ui, Vec2::new(w, 130.0), &[(&h.rx, RX_C), (&h.tx, TX_C)], nice_ceil(max), step, &|v| {
+                    fmt_rate(v as f64)
+                });
                 ui.add_space(6.0);
             }
         }
@@ -2292,7 +2527,102 @@ fn stat(ui: &mut Ui, label: &str, value: String) {
     ui.label(value);
 }
 
-/// Draws series as lines against `max`, newest sample on the right.
+/// A byte rate rounded up to a round figure (1, 2 or 5 times a power of ten, in B, KB, MB…),
+/// so the axis of a rate graph reads in whole steps.
+fn nice_ceil(v: f32) -> f32 {
+    let mut unit = 1.0f32;
+    while v / unit >= 1024.0 {
+        unit *= 1024.0;
+    }
+    let m = v / unit;
+    // Only figures whose quarters are also round, since the axis is marked in quarters.
+    let step = [1.0, 4.0, 8.0, 20.0, 40.0, 80.0, 100.0, 200.0, 400.0, 800.0, 1024.0]
+        .into_iter()
+        .find(|s| *s >= m)
+        .unwrap_or(1024.0);
+    step * unit
+}
+
+/// The time of day now, in seconds, by the PC's own clock.
+fn clock_secs() -> f64 {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    t.wHour as f64 * 3600.0 + t.wMinute as f64 * 60.0 + t.wSecond as f64 + t.wMilliseconds as f64 / 1000.0
+}
+
+/// A full graph with axes: values up the left side in their own unit (`label` turns a value
+/// into text), and the time of day under each vertical grid line. `step` is the seconds
+/// between samples, which is what places the time lines.
+fn chart(
+    ui: &mut Ui,
+    size: Vec2,
+    series: &[(&History, Color32)],
+    max: f32,
+    step: f32,
+    label: &dyn Fn(f32) -> String,
+) {
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    let weak = ui.visuals().weak_text_color();
+    let font = FontId::proportional(11.0);
+    let grid = Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.8));
+    let p = ui.painter_at(outer);
+    // Room for the widest value on the left and one line of times underneath.
+    let gutter = (0..=4)
+        .map(|k| p.layout_no_wrap(label(max * k as f32 / 4.0), font.clone(), weak).size().x)
+        .fold(0.0, f32::max)
+        + 10.0;
+    let rect = egui::Rect::from_min_max(
+        Pos2::new(outer.left() + gutter, outer.top() + 6.0),
+        Pos2::new(outer.right(), outer.bottom() - 18.0),
+    );
+    p.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+
+    // Values: a line and a figure at each quarter.
+    for k in 0..=4 {
+        let y = rect.bottom() - rect.height() * k as f32 / 4.0;
+        if k > 0 && k < 4 {
+            p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid);
+        }
+        p.text(
+            Pos2::new(rect.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            label(max * k as f32 / 4.0),
+            font.clone(),
+            weak,
+        );
+    }
+
+    // Time: lines on round clock times, so they travel left with the data.
+    let per_px = step.max(0.05) * (HIST as f32 - 1.0) / rect.width();
+    let span = per_px * rect.width();
+    let every = [5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0]
+        .into_iter()
+        .find(|e| span / e <= (rect.width() / 110.0).max(2.0))
+        .unwrap_or(3600.0) as f64;
+    let now = clock_secs();
+    let mut t = (now / every).floor() * every;
+    while now - t <= span as f64 {
+        let x = rect.right() - (now - t) as f32 / per_px;
+        p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid);
+        let day = t.rem_euclid(86_400.0) as u32;
+        let text = if every >= 60.0 {
+            format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
+        } else {
+            format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60)
+        };
+        let w = p.layout_no_wrap(text.clone(), font.clone(), weak).size().x;
+        // A label that would run off either end is left out, not cut.
+        if x - w / 2.0 >= rect.left() && x + w / 2.0 <= rect.right() {
+            p.text(Pos2::new(x, rect.bottom() + 3.0), Align2::CENTER_TOP, text, font.clone(), weak);
+        }
+        t -= every;
+    }
+
+    plot(&ui.painter_at(rect), rect, series, max);
+}
+
+/// Draws series as lines against `max`, newest sample on the right. No axes: for the small
+/// graphs, where the headline beside them gives the figure.
 fn graph(ui: &mut Ui, size: Vec2, series: &[(&History, Color32)], max: f32) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -2304,6 +2634,11 @@ fn graph(ui: &mut Ui, size: Vec2, series: &[(&History, Color32)], max: f32) {
             Stroke::new(1.0, GRID_C),
         );
     }
+    plot(&painter, rect, series, max);
+}
+
+/// The lines themselves, with a soft fill under each.
+fn plot(painter: &egui::Painter, rect: egui::Rect, series: &[(&History, Color32)], max: f32) {
     let step = rect.width() / (HIST as f32 - 1.0);
     let max = max.max(f32::EPSILON);
     for (h, color) in series {
@@ -2320,7 +2655,20 @@ fn graph(ui: &mut Ui, size: Vec2, series: &[(&History, Color32)], max: f32) {
                 Pos2::new(x, y)
             })
             .collect();
-        painter.add(Shape::line(pts, Stroke::new(1.5, *color)));
+        // A soft fill under the line makes the level readable at a glance.
+        let fill = color.gamma_multiply(0.16);
+        let mut mesh = egui::Mesh::default();
+        for (i, p) in pts.iter().enumerate() {
+            mesh.colored_vertex(*p, fill);
+            mesh.colored_vertex(Pos2::new(p.x, rect.bottom()), fill);
+            if i > 0 {
+                let b = i as u32 * 2;
+                mesh.add_triangle(b - 2, b - 1, b);
+                mesh.add_triangle(b - 1, b, b + 1);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+        painter.add(Shape::line(pts, Stroke::new(1.6, *color)));
     }
 }
 
@@ -2395,37 +2743,1493 @@ pub fn fmt_duration(secs: u64) -> String {
     }
 }
 
-/// The About box: the icon, the name and the version.
-fn about_window(app: &mut App, ctx: &egui::Context) {
-    if !app.about_open {
+// ------------------------------------------------------------ Help and About
+
+/// True while Help or About is open: the tab underneath then leaves the keyboard alone.
+static MODAL: AtomicBool = AtomicBool::new(false);
+
+fn modal() -> bool {
+    MODAL.load(Ordering::Relaxed)
+}
+
+/// Loads the icon once, for the title bar and the About box.
+fn load_icon(app: &mut App, ctx: &egui::Context) {
+    if app.icon_tried {
         return;
     }
-    if app.about_icon.is_none()
-        && let Some((w, h, rgba)) = crate::icon::rgba()
-    {
+    app.icon_tried = true;
+    if let Some((w, h, rgba)) = crate::icon::rgba() {
         let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        app.about_icon = Some(ctx.load_texture("hogtie-icon", img, Default::default()));
+        app.icon_tex = Some(ctx.load_texture("hogtie-icon", img, egui::TextureOptions::LINEAR));
     }
-    let mut open = true;
+}
+
+fn icon_image(app: &App, size: f32) -> Option<egui::Image<'static>> {
+    app.icon_tex.as_ref().map(|t| {
+        egui::Image::new(egui::load::SizedTexture::new(t.id(), Vec2::splat(size)))
+    })
+}
+
+/// A small rounded label, for the version and platform in the About box.
+fn chip(ui: &mut Ui, text: impl Into<String>) {
+    egui::Frame::new()
+        .fill(ui.visuals().widgets.inactive.bg_fill)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small());
+        });
+}
+
+fn caption(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text.to_uppercase()).small().weak());
+    ui.add_space(2.0);
+}
+
+/// The About box photographs, loaded the first time the box opens.
+pub struct Art {
+    arena: egui::TextureHandle,
+    hog_run: egui::TextureHandle,
+    hog_tied: egui::TextureHandle,
+    wrangler: egui::TextureHandle,
+}
+
+fn load_art(ctx: &egui::Context) -> Option<Art> {
+    let tex = |name: &str, bytes: &[u8]| -> Option<egui::TextureHandle> {
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let img = egui::ColorImage::from_rgba_unmultiplied(size, &img);
+        Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
+    };
+    Some(Art {
+        arena: tex("about-arena", include_bytes!("../assets/about/arena.jpg"))?,
+        hog_run: tex("about-hog-run", include_bytes!("../assets/about/hog_run.png"))?,
+        hog_tied: tex("about-hog-tied", include_bytes!("../assets/about/hog_tied.png"))?,
+        wrangler: tex("about-wrangler", include_bytes!("../assets/about/wrangler.png"))?,
+    })
+}
+
+/// Smooth 0..1 ramp of `x` between `a` and `b`.
+fn ramp(x: f32, a: f32, b: f32) -> f32 {
+    let u = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn fade(c: Color32, alpha: f32) -> Color32 {
+    c.gamma_multiply(alpha.clamp(0.0, 1.0))
+}
+
+/// Paints a photo `width` wide, centred on `center`.
+fn sprite(ui: &Ui, tex: &egui::TextureHandle, center: Pos2, width: f32, stretch: Vec2, angle: f32, alpha: f32) {
+    let sz = tex.resolution_vec2();
+    let size = Vec2::new(width * stretch.x, width * sz.y / sz.x * stretch.y);
+    egui::Image::new(tex)
+        .rotate(angle, Vec2::splat(0.5))
+        .tint(fade(Color32::WHITE, alpha))
+        .paint_at(ui, egui::Rect::from_center_size(center, size));
+}
+
+/// A lariat: a dark core with a tan strand over it.
+fn rope(p: &egui::Painter, pts: Vec<Pos2>, alpha: f32) {
+    p.add(Shape::line(pts.clone(), Stroke::new(3.6, fade(Color32::from_rgb(0x4a, 0x35, 0x1c), alpha))));
+    p.add(Shape::line(pts, Stroke::new(2.0, fade(Color32::from_rgb(0xdd, 0xbb, 0x7e), alpha))));
+}
+
+/// A rope hanging from `a` to `b` with `sag` pixels of slack.
+fn hanging(a: Pos2, b: Pos2, sag: f32) -> Vec<Pos2> {
+    (0..=24)
+        .map(|i| {
+            let u = i as f32 / 24.0;
+            let p = a + (b - a) * u;
+            Pos2::new(p.x, p.y + sag * 4.0 * u * (1.0 - u))
+        })
+        .collect()
+}
+
+fn ellipse(c: Pos2, rx: f32, ry: f32) -> Vec<Pos2> {
+    (0..=40)
+        .map(|i| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            Pos2::new(c.x + rx * a.cos(), c.y + ry * a.sin())
+        })
+        .collect()
+}
+
+/// The runaway program: a little window with its CPU pinned, before it shows its true shape.
+fn runaway_window(p: &egui::Painter, c: Pos2, size: Vec2, alpha: f32) {
+    let r = egui::Rect::from_center_size(c, size);
+    p.rect_filled(r.translate(Vec2::new(3.0, 5.0)), 7.0, fade(Color32::from_black_alpha(110), alpha));
+    p.rect_filled(r, 7.0, fade(Color32::from_rgb(0xf4, 0xf5, 0xf7), alpha));
+    let bar = egui::Rect::from_min_size(r.min, Vec2::new(r.width(), r.height() * 0.24));
+    p.rect_filled(bar, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, fade(Color32::from_rgb(0x2b, 0x33, 0x40), alpha));
+    for (i, col) in [BAD_C, WARN_C, RX_C].into_iter().enumerate() {
+        p.circle_filled(Pos2::new(bar.left() + 10.0 + i as f32 * 9.0, bar.center().y), 2.6, fade(col, alpha));
+    }
+    p.text(
+        Pos2::new(r.center().x, r.top() + r.height() * 0.44),
+        Align2::CENTER_CENTER,
+        "runaway.exe",
+        FontId::proportional(r.height() * 0.15),
+        fade(Color32::from_rgb(0x2a, 0x2f, 0x38), alpha),
+    );
+    let meter = egui::Rect::from_min_size(
+        Pos2::new(r.left() + 10.0, r.top() + r.height() * 0.60),
+        Vec2::new(r.width() - 20.0, r.height() * 0.13),
+    );
+    p.rect_filled(meter, 3.0, fade(BAD_C, alpha));
+    p.text(
+        Pos2::new(r.center().x, r.top() + r.height() * 0.86),
+        Align2::CENTER_CENTER,
+        "CPU 100% · Not responding",
+        FontId::proportional(r.height() * 0.11),
+        fade(BAD_C, alpha),
+    );
+}
+
+const HERO: Vec2 = Vec2::new(660.0, 280.0);
+/// Seconds for one telling of the story before it starts again.
+const STORY: f32 = 15.0;
+
+/// The About box's moving picture: a runaway program bolts into the arena, shows itself to be a
+/// hog, and the wrangler ropes and ties it. `t` is seconds since the box opened.
+fn hero(ui: &mut Ui, art: &Art, t: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(HERO, Sense::click());
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let ui = &inner;
+    let p = ui.painter();
+    let t = t % STORY;
+
+    egui::Image::new(&art.arena)
+        .corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
+        .paint_at(ui, rect);
+
+    let ground = rect.bottom() - 44.0;
+    let (t_morph, t_hog, t_throw, t_catch) = (1.7, 2.4, 2.9, 3.6);
+    let catch_x = rect.left() + rect.width() * 0.63;
+
+    // Dust motes drifting in the low sun, all the time.
+    for i in 0..22 {
+        let f = i as f32;
+        let seed = (f * 12.9898).sin() * 43758.547;
+        let rnd = seed - seed.floor();
+        let x = rect.left() + ((rnd * rect.width() + t * (6.0 + rnd * 10.0)) % rect.width());
+        let y = rect.top() + 70.0 + ((f * 37.0) % 150.0) + (t * 0.7 + f).sin() * 6.0;
+        let a = 0.12 + 0.16 * (t * 1.3 + f * 2.1).sin().abs();
+        p.circle_filled(Pos2::new(x, y), 1.0 + rnd * 1.6, fade(Color32::from_rgb(0xff, 0xd9, 0x9a), a));
+    }
+
+    // The wrangler, breathing a little, and the point the rope leaves the hand.
+    let wr_w = 172.0;
+    let wr_h = wr_w * art.wrangler.resolution_vec2().y / art.wrangler.resolution_vec2().x;
+    let lean = if t < t_catch { (t * 5.0).sin() * 0.012 } else { -0.03 * ramp(t, t_catch, t_catch + 0.3) };
+    let wr_c = Pos2::new(rect.left() + 112.0, ground + 22.0 - wr_h / 2.0);
+    let hand = Pos2::new(wr_c.x - wr_w / 2.0 + wr_w * 0.90, wr_c.y - wr_h / 2.0 + wr_h * 0.21);
+
+    // The runaway: where it is now. It bolts in from the right and slows as the rope bites.
+    let run = ramp(t, 0.0, t_catch + 0.2);
+    let x = rect.right() + 150.0 + (catch_x - rect.right() - 150.0) * (t / t_catch).min(1.0).powf(0.85);
+    let gallop = -((t * 12.0).sin().abs()) * 9.0 * (1.0 - ramp(t, t_catch - 0.1, t_catch));
+    let hog_w = 196.0;
+    let run_c = Pos2::new(x, ground - 34.0 + gallop);
+    let tied_c = Pos2::new(catch_x, ground - 22.0);
+    let _ = run;
+
+    // Dust kicked up behind it while it runs.
+    if t < t_catch + 0.5 {
+        for k in 0..7 {
+            let age = (t * 2.6 + k as f32 / 7.0).fract();
+            let c = Pos2::new(x + 70.0 + age * 70.0, ground + 8.0 - age * 26.0);
+            let a = (1.0 - age) * 0.30 * (1.0 - ramp(t, t_catch, t_catch + 0.5));
+            p.circle_filled(c, 5.0 + age * 16.0, fade(Color32::from_rgb(0xc9, 0x9a, 0x62), a));
+        }
+    }
+
+    sprite(ui, &art.wrangler, wr_c, wr_w, Vec2::splat(1.0), lean, 1.0);
+
+    // Act 1: the program, shaking with effort. Act 2: it turns into the hog it always was.
+    let m = ramp(t, t_morph, t_hog);
+    if m < 1.0 {
+        let shake = Vec2::new((t * 61.0).sin() * 2.0, (t * 47.0).cos() * 2.0);
+        let squish = Vec2::new(1.0 + 0.45 * (m * std::f32::consts::PI).sin(), 1.0 - 0.25 * m);
+        runaway_window(p, run_c + shake, Vec2::new(132.0, 92.0) * squish, 1.0 - m);
+    }
+    if m > 0.0 && m < 1.0 {
+        let glow = (m * std::f32::consts::PI).sin();
+        p.circle_filled(run_c, 30.0 + m * 70.0, fade(Color32::from_rgb(0xff, 0xe6, 0xb0), glow * 0.45));
+        for k in 0..12 {
+            let a = k as f32 / 12.0 * std::f32::consts::TAU + t * 3.0;
+            let d = Vec2::new(a.cos(), a.sin());
+            p.line_segment(
+                [run_c + d * (30.0 + m * 60.0), run_c + d * (44.0 + m * 90.0)],
+                Stroke::new(2.0, fade(Color32::WHITE, glow * 0.8)),
+            );
+        }
+    }
+    if m > 0.0 && t < t_catch {
+        let pop = 0.55 + 0.45 * m + 0.12 * (m * std::f32::consts::PI).sin();
+        let tilt = (t * 12.0).sin() * 0.05;
+        sprite(ui, &art.hog_run, run_c, hog_w * pop, Vec2::splat(1.0), tilt, m);
+    }
+
+    // The lasso: spinning overhead, thrown, then drawn tight.
+    if t < t_throw {
+        let c = hand + Vec2::new(-6.0, -46.0);
+        let spin = t * 9.0;
+        let ring = ellipse(c, 40.0, 9.0 + 5.0 * spin.sin().abs());
+        let hold = Pos2::new(c.x + 40.0 * spin.cos(), c.y + 12.0 * spin.sin());
+        rope(p, hanging(hand, hold, 4.0), 1.0);
+        rope(p, ring, 1.0);
+    } else if t < t_catch {
+        let u = ramp(t, t_throw, t_catch);
+        let from = hand + Vec2::new(-6.0, -46.0);
+        let mut c = from + (run_c - from) * u;
+        c.y -= 70.0 * (u * std::f32::consts::PI).sin();
+        rope(p, hanging(hand, c, 26.0 * (1.0 - u)), 1.0);
+        rope(p, ellipse(c, 40.0 + 14.0 * u, 12.0 + 20.0 * u), 1.0);
+    } else {
+        let u = t - t_catch;
+        // The hog lands on its side and settles with a bounce.
+        let bounce = (-5.0 * u).exp() * (u * 17.0).cos();
+        let stretch = Vec2::new(1.0 + 0.10 * bounce, 1.0 - 0.16 * bounce);
+        let c = tied_c + Vec2::new(0.0, 8.0 * bounce);
+        let burst = 1.0 - ramp(u, 0.0, 0.55);
+        if burst > 0.0 {
+            p.circle_filled(tied_c, 40.0 + u * 190.0, fade(Color32::WHITE, burst * 0.35));
+            for k in 0..10 {
+                let a = k as f32 / 10.0 * std::f32::consts::PI + std::f32::consts::PI;
+                let d = Vec2::new(a.cos() * 1.5, a.sin() * 0.6);
+                p.circle_filled(
+                    tied_c + Vec2::new(0.0, 28.0) + d * (30.0 + u * 120.0),
+                    8.0 + u * 26.0,
+                    fade(Color32::from_rgb(0xc9, 0x9a, 0x62), burst * 0.45),
+                );
+            }
+        }
+        sprite(ui, &art.hog_tied, c, hog_w, stretch, 0.0, 1.0);
+        let knot = c + Vec2::new(-18.0, 32.0);
+        let sway = (t * 2.2).sin() * 2.0;
+        rope(p, hanging(hand, knot, 10.0 + sway + 22.0 * (-3.0 * u).exp()), 1.0);
+    }
+
+    // The name arrives once the job is done.
+    let top = egui::Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 120.0));
+    let mut shade = egui::Mesh::default();
+    let dark = Color32::from_black_alpha(150);
+    shade.colored_vertex(top.left_top(), dark);
+    shade.colored_vertex(top.right_top(), dark);
+    shade.colored_vertex(top.right_bottom(), Color32::TRANSPARENT);
+    shade.colored_vertex(top.left_bottom(), Color32::TRANSPARENT);
+    shade.add_triangle(0, 1, 2);
+    shade.add_triangle(0, 2, 3);
+    let title = ramp(t, t_catch + 0.25, t_catch + 0.95);
+    if title > 0.0 {
+        let mut shade = shade;
+        for v in &mut shade.vertices {
+            v.color = fade(v.color, title);
+        }
+        p.add(Shape::mesh(shade));
+        let at = Pos2::new(rect.center().x + 60.0, rect.top() + 52.0 + (1.0 - title) * 14.0);
+        for (off, col) in [(Vec2::new(0.0, 3.0), Color32::from_black_alpha(200)), (Vec2::ZERO, Color32::WHITE)] {
+            p.text(at + off, Align2::CENTER_CENTER, "hogtie", FontId::proportional(58.0), fade(col, title));
+        }
+        let sub = ramp(t, t_catch + 0.8, t_catch + 1.5);
+        p.text(
+            at + Vec2::new(0.0, 40.0),
+            Align2::CENTER_CENTER,
+            "Every runaway program, roped and tied.",
+            FontId::proportional(15.5),
+            fade(Color32::from_rgb(0xff, 0xe9, 0xc4), sub),
+        );
+    } else if t < t_morph {
+        let a = ramp(t, 0.1, 0.5);
+        p.text(
+            Pos2::new(rect.center().x + 60.0, rect.top() + 34.0),
+            Align2::CENTER_CENTER,
+            "A program is running away with your PC…",
+            FontId::proportional(15.5),
+            fade(Color32::WHITE, a),
+        );
+    }
+
+    // Fade out and in where the story starts over.
+    let black = (1.0 - ramp(t, 0.0, 0.4)).max(ramp(t, STORY - 0.7, STORY));
+    if black > 0.0 {
+        p.rect_filled(rect, egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, fade(Color32::BLACK, black));
+    }
+    resp
+}
+
+/// One live figure in the About box.
+fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: String, level: Option<(f32, Color32)>) {
+    egui::Frame::new()
+        .fill(ui.visuals().widgets.inactive.bg_fill)
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(label.to_uppercase()).small().weak());
+                ui.label(RichText::new(value).size(20.0).strong());
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), Sense::hover());
+                if let Some((frac, color)) = level {
+                    ui.painter().rect_filled(bar, 2.0, ui.visuals().widgets.inactive.bg_fill);
+                    let mut on = bar;
+                    on.set_width(bar.width() * frac.clamp(0.0, 1.0));
+                    ui.painter().rect_filled(on, 2.0, color);
+                }
+            });
+        });
+}
+
+/// What hogtie does, for the About box: a colour, one word, one line.
+const FEATURES: [(Color32, &str, &str); 5] = [
+    (CPU_C, "See", "Every process, service and startup entry, with its owner."),
+    (MEM_C, "Understand", "Live graphs, and bars that show which program uses what."),
+    (RX_C, "Act", "End tasks, control services and switch startup entries."),
+    (DISK_C, "Verify", "Signature and fingerprint checks that stay on this PC."),
+    (GPU_C, "Automate", "A built-in MCP server, so Claude can investigate for you."),
+];
+
+/// The About box: the story of the name, live figures, what hogtie does, and where to go next.
+fn about_window(app: &mut App, ctx: &egui::Context) {
+    if !app.about_open {
+        app.about_t0 = -1.0;
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.about_open = false;
+        return;
+    }
+    if !app.art_tried {
+        app.art_tried = true;
+        app.art = load_art(ctx);
+    }
+    let now = ctx.input(|i| i.time);
+    if app.about_t0 < 0.0 {
+        app.about_t0 = now;
+    }
+    let t = (now - app.about_t0) as f32;
+    ctx.request_repaint();
+
+    let version = env!("CARGO_PKG_VERSION");
+    let s = &app.s;
+    let os = if s.os.is_empty() { "Windows".to_string() } else { s.os.clone() };
+    let details = format!(
+        "hogtie {version}\nWindows: {os}\nComputer: {}\nProcessor: {} · {} logical cores\nMemory: {}\nUp time: {}",
+        s.host,
+        s.cpu_brand.trim(),
+        s.cores,
+        fmt_bytes(s.mem_total),
+        fmt_duration(s.uptime)
+    );
+    let mem_frac = s.mem_used as f32 / s.mem_total.max(1) as f32;
+    let (mut close, mut help, mut licenses, mut copy, mut replay) = (false, false, false, false, false);
+    let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0.0);
     egui::Window::new("About hogtie")
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
+        .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(t) = &app.about_icon {
-                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                        t.id(),
-                        Vec2::splat(64.0),
-                    )));
-                }
-                ui.vertical(|ui| {
-                    ui.heading("hogtie");
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                    ui.label("A lightweight task manager for Windows, with a built-in MCP server.");
+            ui.set_width(HERO.x);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(art) = &app.art {
+                replay = hero(ui, art, t).on_hover_text("Click to play again").clicked();
+            }
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 14)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    if let Some(img) = icon_image(app, 30.0) {
+                        ui.add(img);
+                    }
+                    ui.label(RichText::new("hogtie").size(22.0).strong());
+                    ui.add_space(4.0);
+                    chip(ui, format!("Version {version}"));
+                    chip(ui, "Windows");
+                    chip(ui, "Rust + egui");
+                });
+                ui.add_space(10.0);
+
+                // This PC, right now.
+                let tile = (ui.available_width() - 3.0 * 8.0) / 4.0 - 24.0;
+                ui.horizontal(|ui| {
+                    stat_tile(ui, tile, "CPU", format!("{:.0}%", s.cpu_total), Some((s.cpu_total / 100.0, CPU_C)));
+                    stat_tile(
+                        ui,
+                        tile,
+                        "Memory",
+                        format!("{:.0}%", mem_frac * 100.0),
+                        Some((mem_frac, MEM_C)),
+                    );
+                    stat_tile(ui, tile, "Processes", s.procs.len().to_string(), None);
+                    stat_tile(ui, tile, "Up time", fmt_duration(s.uptime), None);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {os} · {} · {} · {} logical cores",
+                        s.host,
+                        s.cpu_brand.trim(),
+                        fmt_bytes(s.mem_total),
+                        s.cores
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(12.0);
+
+                egui::Grid::new("about_features").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                    for (color, title, text) in FEATURES {
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, color);
+                            ui.label(RichText::new(title).strong());
+                        });
+                        ui.label(text);
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "hogtie makes no network connection of its own. A file fingerprint or a program name only leaves this PC when you click a lookup button.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    help = ui.button("Help   F1").clicked();
+                    licenses = ui
+                        .button("Licenses")
+                        .on_hover_text("The open-source components hogtie is built from")
+                        .clicked();
+                    copy = ui
+                        .button("Copy details")
+                        .on_hover_text("Copies the version and this PC's details, for a bug report")
+                        .clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.button("Close   Esc").clicked();
+                    });
                 });
             });
         });
-    app.about_open = open;
+    if replay {
+        app.about_t0 = now;
+    }
+    if copy {
+        ctx.copy_text(details);
+    }
+    if help || licenses {
+        app.about_open = false;
+        app.help_open = true;
+        app.help_focus = true;
+        if licenses && let Some(i) = help::topic_for_link("licenses.md") {
+            app.help_filter.clear();
+            app.help_topic = i;
+        }
+    }
+    if close {
+        app.about_open = false;
+    }
+}
+
+/// Gives the help pages their built-in screenshots. They are stored light; on a dark page
+/// their lightness is flipped (hues kept) so they sit in the page instead of glaring out of it.
+struct HelpPics<'a>(&'a mut HashMap<String, egui::TextureHandle>);
+
+impl kit_shell::markdown::Host for HelpPics<'_> {
+    fn picture(&mut self, ctx: &egui::Context, path: &std::path::Path) -> kit_shell::markdown::Picture {
+        use kit_shell::markdown::Picture;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let dark = ctx.global_style().visuals.dark_mode;
+        let key = format!("{name}{}", if dark { "#dark" } else { "" });
+        if !self.0.contains_key(&key) {
+            let Some(img) = help::picture(name).and_then(|b| image::load_from_memory(b).ok()) else {
+                return Picture::Failed("Picture not found".into());
+            };
+            let mut img = img.to_rgba8();
+            // Photographs stay as they are; only screenshots follow the theme.
+            if dark && !help::is_photo(name) {
+                for px in img.pixels_mut() {
+                    let [r, g, b, _] = px.0;
+                    let shift = 255 - r.max(g).max(b) as i32 - r.min(g).min(b) as i32;
+                    // The lightest tone lands on the page colour, not on pure black.
+                    let lift = |c: u8, base: i32| (base + (c as i32 + shift) * (255 - base) / 255).clamp(0, 255) as u8;
+                    px.0[0] = lift(r, 0x14);
+                    px.0[1] = lift(g, 0x17);
+                    px.0[2] = lift(b, 0x1c);
+                }
+            }
+            let size = [img.width() as usize, img.height() as usize];
+            let img = egui::ColorImage::from_rgba_unmultiplied(size, &img);
+            self.0.insert(key.clone(), ctx.load_texture(&key, img, egui::TextureOptions::LINEAR));
+        }
+        let tex = &self.0[&key];
+        Picture::Ready(tex.id(), tex.resolution_vec2())
+    }
+}
+
+/// The Help window: a searchable list of topics on the left, the chosen one on the right.
+fn help_window(app: &mut App, ctx: &egui::Context) {
+    if !app.help_open {
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.help_open = false;
+        return;
+    }
+    let f = app.help_filter.trim().to_lowercase();
+    let shown: Vec<usize> = (0..help::TOPICS.len())
+        .filter(|&i| {
+            let t = &help::TOPICS[i];
+            f.is_empty() || t.title.to_lowercase().contains(&f) || t.text.to_lowercase().contains(&f)
+        })
+        .collect();
+    // Up and Down step through the listed topics, also while typing in the search box.
+    let step: i32 = ctx.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            1
+        } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+            -1
+        } else {
+            0
+        }
+    });
+    if !shown.is_empty() && (step != 0 || !shown.contains(&app.help_topic)) {
+        let next = match shown.iter().position(|&i| i == app.help_topic) {
+            Some(cur) => (cur as i32 + step).clamp(0, shown.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        app.help_topic = shown[next];
+    }
+    if app.help_shown != Some(app.help_topic) {
+        app.help_view.set_markdown(help::TOPICS[app.help_topic].text);
+        // A new scroll position for every visit, so a topic always opens at its top.
+        app.help_visit += 1;
+        app.help_view.set_id_salt(("help page", app.help_visit));
+        // Any folder will do: it only lets a page's `../img/…` picture links resolve.
+        app.help_view.set_base(Some("help/pages/page.md".into()));
+        app.help_shown = Some(app.help_topic);
+    }
+
+    let mut open = true;
+    let mut link = None;
+    egui::Window::new("hogtie Help")
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([940.0, 620.0])
+        .show(ctx, |ui| {
+            egui::Panel::left("help_topics")
+                .resizable(true)
+                .default_size(270.0)
+                .show(ui, |ui| {
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut app.help_filter)
+                            .hint_text("Search help")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if app.help_focus {
+                        search.request_focus();
+                        app.help_focus = false;
+                    }
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.with_layout(
+                                egui::Layout::top_down_justified(egui::Align::LEFT),
+                                |ui| {
+                                    let mut group = "";
+                                    for &i in &shown {
+                                        let t = &help::TOPICS[i];
+                                        if t.group != group {
+                                            group = t.group;
+                                            ui.add_space(8.0);
+                                            caption(ui, group);
+                                        }
+                                        if ui.selectable_label(app.help_topic == i, t.title).clicked() {
+                                            app.help_topic = i;
+                                        }
+                                    }
+                                    if shown.is_empty() {
+                                        ui.label(RichText::new("No topic matches.").weak());
+                                    }
+                                },
+                            );
+                        });
+                });
+            egui::CentralPanel::default().show(ui, |ui| {
+                link = app.help_view.show_with(ui, &mut HelpPics(&mut app.help_pics));
+            });
+        });
+    if let Some(l) = link {
+        if l.starts_with("http") {
+            ctx.open_url(egui::OpenUrl::new_tab(l));
+        } else if let Some(i) = help::topic_for_link(&l) {
+            app.help_topic = i;
+        }
+    }
+    if !open {
+        app.help_open = false;
+    }
+}
+
+// ------------------------------------------------------------------ Overview
+
+/// One program on the Overview map: every process of that name, added together.
+struct Orb {
+    name: String,
+    /// Its largest process: the one a click selects.
+    pid: u32,
+    mem: u64,
+    cpu: f32,
+    count: usize,
+}
+
+/// A program's colour by how hard it is working: calm blue through violet and amber to red.
+fn heat(cpu: f32) -> Color32 {
+    if cpu >= 20.0 {
+        HOT_C
+    } else if cpu >= 5.0 {
+        TX_C
+    } else if cpu >= 1.0 {
+        MEM_C
+    } else {
+        Color32::from_rgb(0x4f, 0xc8, 0xff)
+    }
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// A point on a tilted circular orbit: `incl` tips it out of the flat plane, `node` turns
+/// it about the vertical, `a` is the place along it.
+fn orbit_point(r: f32, incl: f32, node: f32, a: f32) -> [f32; 3] {
+    let (x, z) = (r * a.cos(), r * a.sin());
+    let (y, z) = (-z * incl.sin(), z * incl.cos());
+    let (sn, cn) = node.sin_cos();
+    [x * cn + z * sn, y, -x * sn + z * cn]
+}
+
+/// A ring gauge: a track and an arc for `frac` of it, starting at the top.
+fn ring(p: &egui::Painter, c: Pos2, r: f32, frac: f32, color: Color32, track: Color32, width: f32) {
+    p.circle_stroke(c, r, Stroke::new(width, track));
+    let n = (frac.clamp(0.0, 1.0) * 64.0).ceil() as usize;
+    if n > 0 {
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2
+                    + (i as f32 / 64.0).min(frac.clamp(0.0, 1.0)) * std::f32::consts::TAU;
+                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            })
+            .collect();
+        p.add(Shape::line(pts, Stroke::new(width, color)));
+    }
+}
+
+/// A glass card on the Overview: title, headline, and a body drawn by `body` in the space
+/// left. True when clicked.
+fn ov_card(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    key: &str,
+    title: &str,
+    headline: &str,
+    accent: Color32,
+    body: impl FnOnce(&egui::Painter, egui::Rect),
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("ov_card", key)), Sense::click());
+    let v = ui.visuals();
+    let p = ui.painter_at(rect);
+    let fill = v.window_fill.gamma_multiply(if v.dark_mode { 0.86 } else { 0.94 });
+    p.rect_filled(rect, 10.0, fill);
+    let edge = if resp.hovered() { accent } else { v.widgets.noninteractive.bg_stroke.color };
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    // A short accent bar marks the card's subject.
+    p.rect_filled(
+        egui::Rect::from_min_size(rect.min + Vec2::new(12.0, 13.0), Vec2::new(3.0, 11.0)),
+        1.5,
+        accent,
+    );
+    p.text(
+        rect.min + Vec2::new(21.0, 11.0),
+        Align2::LEFT_TOP,
+        title.to_uppercase(),
+        FontId::proportional(11.0),
+        v.weak_text_color(),
+    );
+    p.text(
+        Pos2::new(rect.right() - 12.0, rect.top() + 9.0),
+        Align2::RIGHT_TOP,
+        headline,
+        FontId::proportional(14.5),
+        v.strong_text_color(),
+    );
+    let inner = egui::Rect::from_min_max(rect.min + Vec2::new(12.0, 34.0), rect.max - Vec2::new(12.0, 12.0));
+    if inner.height() > 8.0 {
+        body(&p, inner);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A labelled bar for the Services and Startup cards.
+fn ov_bar(p: &egui::Painter, r: egui::Rect, frac: f32, color: Color32, track: Color32, text: &str, ink: Color32) {
+    p.text(r.left_top(), Align2::LEFT_TOP, text, FontId::proportional(12.0), ink);
+    let bar = egui::Rect::from_min_size(Pos2::new(r.left(), r.top() + 20.0), Vec2::new(r.width(), 6.0));
+    p.rect_filled(bar, 3.0, track);
+    let mut on = bar;
+    on.set_width(bar.width() * frac.clamp(0.0, 1.0));
+    p.rect_filled(on, 3.0, color);
+}
+
+/// The Overview tab: every program as a glowing body round the PC's core, sized by memory
+/// and coloured by CPU, with a card for each part of the PC down both sides.
+fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let v = ui.visuals().clone();
+    let dark = v.dark_mode;
+    let t = ui.input(|i| i.time) as f32;
+    // The map moves, so it redraws about thirty times a second while it is on screen.
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+
+    // ---- backdrop
+    let p = ui.painter_at(full);
+    p.rect_filled(full, 0.0, v.extreme_bg_color);
+    let c = full.center();
+    let glow = if dark { Color32::from_rgb(0x1b, 0x3a, 0x6b) } else { Color32::from_rgb(0xcf, 0xe3, 0xff) };
+    for k in 0..7 {
+        let r = full.height() * (0.62 - k as f32 * 0.075);
+        p.circle_filled(c, r, glow.gamma_multiply(0.10));
+    }
+
+    // ---- cards down both sides
+    let gap = 10.0;
+    let cw = if full.width() < 980.0 { 208.0 } else { 252.0 };
+    let ch = (full.height() - gap * 5.0) / 4.0;
+    let slot = |right: bool, k: usize| {
+        let x = if right { full.right() - gap - cw } else { full.left() + gap };
+        egui::Rect::from_min_size(Pos2::new(x, full.top() + gap + k as f32 * (ch + gap)), Vec2::new(cw, ch))
+    };
+    let s = &app.s;
+    let track = v.widgets.inactive.bg_fill;
+    let ink = v.text_color();
+    let grid3 = v.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.7);
+    let mut go: Option<(Tab, usize)> = None;
+    let mut cores_view = false;
+
+    if ov_card(ui, slot(false, 0), "cpu", "CPU", &format!("{:.0}%", s.cpu_total), CPU_C, |p, r| {
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_cpu, CPU_C)], 100.0, grid3)
+    }) {
+        go = Some((Tab::Performance, 0));
+    }
+    let n_cores = s.cpu_cores.len().max(1);
+    if ov_card(ui, slot(false, 1), "cores", "Cores", &format!("{n_cores}"), CPU_C, |p, r| {
+        cores3d(p, r, &s.cpu_cores, track);
+    }) {
+        go = Some((Tab::Performance, 0));
+        cores_view = true;
+    }
+    if ov_card(ui, slot(false, 2), "gpu", "GPU", &format!("{:.0}%", app.gpu_total.min(100.0)), GPU_C, |p, r| {
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_gpu, GPU_C)], 100.0, grid3)
+    }) {
+        go = Some((Tab::Performance, 2));
+    }
+    let net = s.nets.first();
+    let net_head = net.map_or("no adapter".to_string(), |n| format!("▼ {}  ▲ {}", fmt_rate(n.rx), fmt_rate(n.tx)));
+    if ov_card(ui, slot(false, 3), "net", "Network", &net_head, RX_C, |p, r| {
+        if let Some(h) = net.and_then(|n| app.h_net.get(&n.name)) {
+            let max = h.rx.max().max(h.tx.max()).max(1024.0);
+            plot3d(&p.with_clip_rect(r), r, &[(&h.rx, RX_C), (&h.tx, TX_C)], max, grid3);
+        }
+    }) {
+        go = Some((Tab::Performance, 4));
+    }
+
+    let mem_frac = s.mem_used as f32 / s.mem_total.max(1) as f32;
+    if ov_card(ui, slot(true, 0), "mem", "Memory", &format!("{:.0}%", mem_frac * 100.0), MEM_C, |p, r| {
+        let rad = (r.height() / 2.0 - 2.0).min(44.0);
+        let at = Pos2::new(r.left() + rad + 6.0, r.center().y - rad * 0.10);
+        donut3d(p, at, rad, mem_frac, MEM_C, track, 9.0);
+        let x = at.x + rad + 16.0;
+        p.text(Pos2::new(x, r.center().y - 9.0), Align2::LEFT_CENTER, fmt_bytes(s.mem_used), FontId::proportional(17.0), v.strong_text_color());
+        p.text(
+            Pos2::new(x, r.center().y + 11.0),
+            Align2::LEFT_CENTER,
+            format!("of {}", fmt_bytes(s.mem_total)),
+            FontId::proportional(12.0),
+            v.weak_text_color(),
+        );
+    }) {
+        go = Some((Tab::Performance, 1));
+    }
+    if ov_card(ui, slot(true, 1), "disk", "Disk", &fmt_rate(s.disk_bps), DISK_C, |p, r| {
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_disk, DISK_C)], app.h_disk.max().max(1024.0 * 1024.0), grid3)
+    }) {
+        go = Some((Tab::Performance, 3));
+    }
+    let svc_run = app.services.iter().filter(|x| x.state == "Running").count();
+    let svc_all = app.services.len();
+    if ov_card(ui, slot(true, 2), "svc", "Services", &format!("{svc_run} running"), DISK_C, |p, r| {
+        let frac = svc_run as f32 / svc_all.max(1) as f32;
+        ov_bar(p, r, frac, RX_C, track, &format!("{svc_run} of {svc_all} running"), ink);
+        let auto_stopped = app
+            .services
+            .iter()
+            .filter(|x| x.state == "Stopped" && svc_text(x, 3).starts_with("Automatic"))
+            .count();
+        p.text(
+            Pos2::new(r.left(), r.top() + 36.0),
+            Align2::LEFT_TOP,
+            format!("{auto_stopped} automatic but stopped"),
+            FontId::proportional(12.0),
+            v.weak_text_color(),
+        );
+    }) {
+        go = Some((Tab::Services, 0));
+    }
+    let starts: Vec<&StartupItem> = app.startup_items.iter().chain(app.startup_tasks.iter()).collect();
+    let st_on = starts.iter().filter(|x| x.enabled).count();
+    let st_run = starts.iter().filter(|x| pid_for_command(&s.procs, &x.command).is_some()).count();
+    if ov_card(ui, slot(true, 3), "start", "Startup", &format!("{st_on} enabled"), RX_C, |p, r| {
+        let frac = st_on as f32 / starts.len().max(1) as f32;
+        ov_bar(p, r, frac, GPU_C, track, &format!("{st_on} of {} start at sign-in", starts.len()), ink);
+        p.text(
+            Pos2::new(r.left(), r.top() + 36.0),
+            Align2::LEFT_TOP,
+            format!("{st_run} running now"),
+            FontId::proportional(12.0),
+            v.weak_text_color(),
+        );
+    }) {
+        go = Some((Tab::Startup, 0));
+    }
+
+    // ---- the map
+    let scene = egui::Rect::from_min_max(
+        Pos2::new(full.left() + cw + gap * 2.0, full.top()),
+        Pos2::new(full.right() - cw - gap * 2.0, full.bottom()),
+    );
+    let scene_resp = ui.interact(scene, ui.scope_id().with("ov_scene"), Sense::click_and_drag());
+    let filter_id = ui.scope_id().with("ov_filter");
+    let p = ui.painter_at(scene);
+    let c = scene.center() + Vec2::new(0.0, 16.0);
+    let unit = (scene.width().min(scene.height()) / 520.0).clamp(0.55, 1.6);
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let tau = std::f32::consts::TAU;
+
+    // Programs: processes of one name together, the largest thirty-six shown.
+    let mut by_name: HashMap<&str, (Orb, u64)> = HashMap::new();
+    for pr in &s.procs {
+        if pr.pid == 0 {
+            continue;
+        }
+        let e = by_name.entry(pr.name.as_str()).or_insert_with(|| {
+            (Orb { name: pr.name.clone(), pid: pr.pid, mem: 0, cpu: 0.0, count: 0 }, 0)
+        });
+        e.0.mem += pr.mem;
+        e.0.cpu += pr.cpu;
+        e.0.count += 1;
+        if pr.mem >= e.1 {
+            e.1 = pr.mem;
+            e.0.pid = pr.pid;
+        }
+    }
+    let programs = by_name.len();
+    let needle = app.ov_filter.trim().to_lowercase();
+    let mut orbs: Vec<Orb> = by_name
+        .into_values()
+        .map(|x| x.0)
+        .filter(|o| needle.is_empty() || o.name.to_lowercase().contains(&needle))
+        .collect();
+    let matching = orbs.len();
+    // Ordered by memory. A busy program outside the largest thirty-six takes the place of
+    // the smallest.
+    orbs.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.name.cmp(&b.name)));
+    let busy: Vec<Orb> = if orbs.len() > 36 {
+        orbs.split_off(36).into_iter().filter(|o| o.cpu >= 5.0).take(4).collect()
+    } else {
+        Vec::new()
+    };
+    orbs.truncate(36 - busy.len());
+    orbs.extend(busy);
+    let top_mem = orbs.iter().map(|o| o.mem).max().unwrap_or(1).max(1) as f32;
+
+    // The camera: drag the map to turn it.
+    if scene_resp.dragged() {
+        let d = scene_resp.drag_delta();
+        app.ov_yaw -= d.x * 0.008;
+        app.ov_pitch = (app.ov_pitch + d.y * 0.006).clamp(0.10, 1.30);
+    }
+    let (sy, cy) = app.ov_yaw.sin_cos();
+    let (sp, cp) = app.ov_pitch.sin_cos();
+    let reach = (scene.width().min(scene.height()) / 2.0 - 44.0 * unit).max(60.0);
+    // World point to screen: the place, the scale at that depth, and the depth (towards you
+    // is positive).
+    let project = |w: [f32; 3]| -> (Pos2, f32, f32) {
+        let (x, z) = (w[0] * cy + w[2] * sy, -w[0] * sy + w[2] * cy);
+        let (y, z) = (w[1] * cp - z * sp, w[1] * sp + z * cp);
+        let k = 3.4 / (3.4 - z);
+        (Pos2::new(c.x + x * reach * k, c.y - y * reach * k), k, z)
+    };
+    // The orbits stop while you point at a body, and slow while one is selected, so a
+    // target holds still. Electrons keep going.
+    let selected_now = app.ov_sel.is_some();
+    let pace = if app.ov_hover || app.frozen || scene_resp.dragged() {
+        0.0
+    } else if selected_now {
+        0.25
+    } else {
+        1.0
+    };
+    app.ov_speed += (pace - app.ov_speed) * (1.0 - (-6.0 * dt).exp());
+    app.ov_t += dt * app.ov_speed;
+    let ot = app.ov_t;
+    let line = if dark { Color32::from_rgb(0x4f, 0xc8, 0xff) } else { Color32::from_rgb(0x2f, 0x6f, 0xde) };
+    let ring3 = |radius: f32, incl: f32, node: f32, col: Color32, front: bool, width: f32| {
+        let mut prev: Option<(Pos2, f32)> = None;
+        for i in 0..=72 {
+            let q = project(orbit_point(radius, incl, node, i as f32 / 72.0 * tau));
+            if let Some((pp, pz)) = prev
+                && ((pz + q.2) / 2.0 >= 0.0) == front
+            {
+                p.line_segment([pp, q.0], Stroke::new(width, col.gamma_multiply(if front { 1.0 } else { 0.4 })));
+            }
+            prev = Some((q.0, q.2));
+        }
+    };
+
+    // Where every body is now.
+    struct Body {
+        pos: Pos2,
+        r: f32,
+        z: f32,
+        k: f32,
+    }
+    let glide = 1.0 - (-3.0 * dt).exp();
+    app.orbs.retain(|name, _| orbs.iter().any(|o| &o.name == name));
+    let mut taken: HashSet<usize> = app.orbs.values().map(|v| v.3).collect();
+    let mut bodies: Vec<Body> = Vec::with_capacity(orbs.len());
+    for (index, o) in orbs.iter().enumerate() {
+        let slot = match app.orbs.get(&o.name) {
+            Some(v) => v.3,
+            None => {
+                let free = (0..).find(|i| !taken.contains(i)).unwrap_or(index);
+                taken.insert(free);
+                free
+            }
+        };
+        // A program keeps the orbit it was first given: its radius, tilt and place on it.
+        let fs = slot as f32;
+        let rr = (0.36 + 0.64 * ((fs + 0.5) / 36.5).sqrt()).min(1.04);
+        let incl = ((fs * 0.618_034).fract() - 0.5) * 0.95;
+        let a = fs * 1.713 + ot * 0.10 / rr.powf(1.5);
+        let want = (6.0 + 17.0 * (o.mem as f32 / top_mem).sqrt()) * unit;
+        // (how far it has faded in, unused, radius, orbit slot)
+        let at = app.orbs.entry(o.name.clone()).or_insert((0.0, 0.0, want * 0.4, slot));
+        at.0 += (1.0 - at.0) * glide;
+        at.2 += (want - at.2) * glide;
+        let (pos, k, z) = project(orbit_point(rr, incl, fs * 2.399_963, a));
+        bodies.push(Body { pos, r: at.2 * k * at.0.max(0.05), z, k });
+    }
+
+    // The body under the pointer: the nearest one to you where they overlap.
+    let pointer = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|q| scene.contains(*q) && !scene_resp.dragged());
+    let mut hovered: Option<usize> = None;
+    if let Some(q) = pointer {
+        for (i, b) in bodies.iter().enumerate() {
+            if q.distance(b.pos) <= b.r + 4.0 && hovered.is_none_or(|h| b.z > bodies[h].z) {
+                hovered = Some(i);
+            }
+        }
+    }
+    app.ov_hover = hovered.is_some();
+
+    // Keys: arrows move to the next body that way, Enter shows it, Esc clears.
+    let cur = orbs.iter().position(|o| app.ov_sel.as_deref() == Some(o.name.as_str()));
+    let keys_ok = !MODAL.load(Ordering::Relaxed) && ui.memory(|m| m.focused().is_none_or(|f| f == filter_id));
+    let mut pick: Option<usize> = None;
+    let (mut enter, mut escape) = (false, false);
+    if keys_ok {
+        let none = egui::Modifiers::NONE;
+        let dir = ui.input_mut(|i| {
+            let mut d = Vec2::ZERO;
+            if i.consume_key(none, Key::ArrowLeft) {
+                d.x -= 1.0;
+            }
+            if i.consume_key(none, Key::ArrowRight) {
+                d.x += 1.0;
+            }
+            if i.consume_key(none, Key::ArrowUp) {
+                d.y -= 1.0;
+            }
+            if i.consume_key(none, Key::ArrowDown) {
+                d.y += 1.0;
+            }
+            enter = i.consume_key(none, Key::Enter);
+            escape = i.consume_key(none, Key::Escape);
+            d
+        });
+        if dir != Vec2::ZERO && !bodies.is_empty() {
+            pick = match cur {
+                None => Some(0),
+                Some(ci) => {
+                    let from = bodies[ci].pos;
+                    let mut best: Option<(usize, f32)> = None;
+                    for (j, b) in bodies.iter().enumerate() {
+                        let d = b.pos - from;
+                        let along = d.dot(dir);
+                        if j == ci || along <= 1.0 {
+                            continue;
+                        }
+                        let score = along + 2.0 * (d - dir * along).length();
+                        if best.is_none_or(|(_, sc)| score < sc) {
+                            best = Some((j, score));
+                        }
+                    }
+                    best.map(|x| x.0)
+                }
+            };
+        }
+    }
+    if scene_resp.clicked() {
+        match hovered {
+            Some(k) => pick = Some(k),
+            None => app.ov_sel = None,
+        }
+    }
+    if let Some(k) = pick {
+        app.ov_sel = Some(orbs[k].name.clone());
+        actions.push(Action::Select(orbs[k].pid));
+    }
+
+    // ---- drawing, far to near
+    // The floor: three faint rings in the plane of the system.
+    for f in [0.45f32, 0.72, 1.0] {
+        ring3(f, 0.0, 0.0, line.gamma_multiply(0.16), false, 1.0);
+        ring3(f, 0.0, 0.0, line.gamma_multiply(0.07), true, 1.0);
+    }
+    // Threads to the core, with a spark running in while the program works.
+    let core_col = heat(s.cpu_total);
+    let beat = 1.0 + 0.05 * (t * (1.5 + s.cpu_total / 25.0)).sin();
+    let core_r = 30.0 * unit * beat;
+    for (i, o) in orbs.iter().enumerate() {
+        let b = &bodies[i];
+        let col = heat(o.cpu);
+        p.line_segment([c, b.pos], Stroke::new(1.0, col.gamma_multiply(0.13)));
+        if o.cpu > 0.2 {
+            let speed = 0.18 + (o.cpu / 30.0).min(1.2);
+            for j in 0..2 {
+                let u = (t * speed + i as f32 * 0.37 + j as f32 * 0.5).fract();
+                let fade = (1.0 - (u - 0.5).abs() * 1.6).max(0.0);
+                p.circle_filled(c + (b.pos - c) * (1.0 - u), 1.8 * unit, col.gamma_multiply(0.9 * fade));
+            }
+        }
+    }
+    let white = Color32::WHITE;
+    let sphere = |at: Pos2, r: f32, col: Color32, depth: f32, gloss: bool| {
+        let lit = 0.55 + 0.45 * depth;
+        for g in 1..4 {
+            p.circle_filled(at, r * (1.0 + g as f32 * 0.28), col.gamma_multiply(0.06 * lit));
+        }
+        let base = mix(v.extreme_bg_color, col, 0.26 + 0.26 * depth);
+        p.circle_filled(at, r, base);
+        // Lit from the upper left, so it reads as a ball.
+        p.circle_filled(at - Vec2::splat(r * 0.16), r * 0.74, mix(base, col, 0.38));
+        if gloss {
+            p.circle_filled(at - Vec2::splat(r * 0.30), r * 0.40, mix(col, white, 0.30).gamma_multiply(0.85 * lit));
+            p.circle_filled(at - Vec2::splat(r * 0.40), (r * 0.13).max(1.0), white.gamma_multiply(0.85 * lit));
+        }
+        p.circle_stroke(at, r, Stroke::new(1.2, col.gamma_multiply(lit)));
+    };
+    // Electrons: one per process, up to six, each on its own tilted ring round the body.
+    // They speed up as the program works.
+    let draw_body = |i: usize| {
+        let (o, b) = (&orbs[i], &bodies[i]);
+        let col = heat(o.cpu);
+        let depth = ((b.z + 1.0) / 2.0).clamp(0.0, 1.0);
+        let lit = 0.55 + 0.45 * depth;
+        let bright = if dark { mix(col, white, 0.5) } else { mix(col, Color32::BLACK, 0.30) };
+        let speed = 1.5 + (o.cpu / 8.0).min(5.0);
+        let electrons = |front: bool| {
+            for j in 0..o.count.min(6) {
+                let fj = j as f32 + i as f32 * 0.7;
+                for tail in (0..5).rev() {
+                    let a = t * speed * (1.0 + j as f32 * 0.13) + fj * 1.9 - tail as f32 * 0.13;
+                    let e = orbit_point(1.0, 0.5 + fj * 0.9, fj * 2.1, a);
+                    if (e[2] >= 0.0) != front {
+                        continue;
+                    }
+                    let q = b.pos + Vec2::new(e[0], -e[1]) * (b.r + 7.0 * unit * b.k);
+                    let fade = 1.0 - tail as f32 * 0.22;
+                    p.circle_filled(q, (2.2 - tail as f32 * 0.32) * unit * b.k, bright.gamma_multiply(fade * lit));
+                }
+            }
+        };
+        electrons(false);
+        sphere(b.pos, b.r, col, depth, true);
+        electrons(true);
+        let chosen = app.ov_sel.as_deref() == Some(o.name.as_str());
+        if chosen || hovered == Some(i) {
+            p.circle_stroke(b.pos, b.r + 5.0 * unit, Stroke::new(2.0, v.selection.stroke.color));
+        }
+    };
+    let mut order: Vec<usize> = (0..bodies.len()).collect();
+    order.sort_by(|a, b| bodies[*a].z.partial_cmp(&bodies[*b].z).unwrap_or(std::cmp::Ordering::Equal));
+    for &i in order.iter().filter(|i| bodies[**i].z < 0.0) {
+        draw_body(i);
+    }
+    // The core: the PC itself, an atom whose electrons speed up with the load.
+    let shells = [(0.17f32, 1.15f32, 0.0f32), (0.21, 1.15, 2.09), (0.25, 1.15, 4.19)];
+    let core_speed = 2.2 + s.cpu_total / 10.0;
+    let core_electrons = |front: bool| {
+        for (n, (radius, incl, node)) in shells.into_iter().enumerate() {
+            ring3(radius, incl, node, mix(line, MEM_C, n as f32 / 2.0).gamma_multiply(0.55), front, 1.2);
+            for e in 0..2 {
+                for tail in (0..6).rev() {
+                    let a = t * core_speed * (1.0 + n as f32 * 0.21) + e as f32 * 3.14 - tail as f32 * 0.11;
+                    let (q, k, z) = project(orbit_point(radius, incl, node, a));
+                    if (z >= 0.0) == front {
+                        let fade = 1.0 - tail as f32 * 0.17;
+                        p.circle_filled(q, (2.6 - tail as f32 * 0.3) * unit * k, (if dark { mix(core_col, white, 0.6) } else { mix(core_col, Color32::BLACK, 0.25) }).gamma_multiply(fade));
+                    }
+                }
+            }
+        }
+    };
+    core_electrons(false);
+    sphere(c, core_r, core_col, 0.7, false);
+    ring(&p, c, core_r, s.cpu_total / 100.0, core_col, core_col.gamma_multiply(0.25), 3.0);
+    p.text(c - Vec2::new(0.0, 3.0), Align2::CENTER_CENTER, format!("{:.0}%", s.cpu_total), FontId::proportional(17.0 * unit), v.strong_text_color());
+    p.text(c + Vec2::new(0.0, 12.0 * unit), Align2::CENTER_CENTER, "CPU", FontId::proportional(9.0 * unit), v.weak_text_color());
+    core_electrons(true);
+    for &i in order.iter().filter(|i| bodies[**i].z >= 0.0) {
+        draw_body(i);
+    }
+    // Names last, so no body covers one.
+    let name_all = !needle.is_empty() && orbs.len() <= 14;
+    for (i, o) in orbs.iter().enumerate() {
+        let b = &bodies[i];
+        let chosen = app.ov_sel.as_deref() == Some(o.name.as_str());
+        if name_all || i < 8 || o.cpu >= 5.0 || chosen || hovered == Some(i) {
+            let name = o.name.trim_end_matches(".exe");
+            let font = FontId::proportional(11.5);
+            let size = p.layout_no_wrap(name.to_string(), font.clone(), ink).size();
+            let at = Pos2::new(b.pos.x, b.pos.y + b.r + 11.0 * unit + size.y / 2.0);
+            let pill = egui::Rect::from_center_size(at, size + Vec2::new(12.0, 4.0));
+            p.rect_filled(pill, 6.0, v.window_fill.gamma_multiply(0.82));
+            p.text(at, Align2::CENTER_CENTER, name, font, ink);
+        }
+    }
+    if orbs.is_empty() {
+        p.text(
+            Pos2::new(c.x, scene.bottom() - 60.0),
+            Align2::CENTER_CENTER,
+            "No program matches the filter",
+            FontId::proportional(13.0),
+            v.weak_text_color(),
+        );
+    }
+
+    // ---- heading, hover card and the selected program's actions
+    p.text(
+        Pos2::new(c.x, scene.top() + 12.0),
+        Align2::CENTER_TOP,
+        "LIVE PROCESS MAP",
+        FontId::proportional(12.0),
+        v.weak_text_color(),
+    );
+    p.text(
+        Pos2::new(c.x, scene.top() + 28.0),
+        Align2::CENTER_TOP,
+        if needle.is_empty() {
+            format!("{programs} programs · {} processes · size is memory · colour is CPU", s.procs.len())
+        } else {
+            format!("{matching} of {programs} programs match")
+        },
+        FontId::proportional(11.0),
+        v.weak_text_color(),
+    );
+    let describe = |o: &Orb| {
+        format!(
+            "{}   ·   {}   ·   {}   ·   {:.1}% CPU",
+            o.name,
+            if o.count == 1 { "1 process".to_string() } else { format!("{} processes", o.count) },
+            fmt_bytes(o.mem),
+            o.cpu
+        )
+    };
+    if hovered.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    } else if scene_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    // A card beside the pointer for the body under it.
+    if let (Some(k), Some(at)) = (hovered, pointer) {
+        let o = &orbs[k];
+        let col = heat(o.cpu);
+        let tip = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("ov_tip")));
+        let rows = [
+            ("Processes", o.count.to_string()),
+            ("Memory", format!("{}  ·  {:.1}% of memory in use", fmt_bytes(o.mem), o.mem as f64 / s.mem_used.max(1) as f64 * 100.0)),
+            ("CPU", format!("{:.1}% of the machine", o.cpu)),
+            ("Largest process", format!("PID {}", o.pid)),
+        ];
+        let (name_f, row_f, small_f) = (FontId::proportional(15.0), FontId::proportional(12.5), FontId::proportional(11.0));
+        let hint = "Click to select  ·  Enter shows its details";
+        let label_w = 104.0;
+        let width = rows
+            .iter()
+            .map(|(_, val)| label_w + tip.layout_no_wrap(val.clone(), row_f.clone(), ink).size().x)
+            .fold(tip.layout_no_wrap(o.name.clone(), name_f.clone(), ink).size().x + 22.0, f32::max)
+            + 28.0;
+        let size = Vec2::new(width, 34.0 + rows.len() as f32 * 19.0 + 40.0);
+        // Beside the pointer, flipped to stay inside the window.
+        let mut min = at + Vec2::new(18.0, 18.0);
+        if min.x + size.x > full.right() {
+            min.x = at.x - 18.0 - size.x;
+        }
+        if min.y + size.y > full.bottom() {
+            min.y = at.y - 18.0 - size.y;
+        }
+        let card = egui::Rect::from_min_size(min, size);
+        tip.rect_filled(card.translate(Vec2::new(0.0, 4.0)).expand(2.0), 12.0, Color32::from_black_alpha(if dark { 90 } else { 35 }));
+        tip.rect_filled(card, 10.0, v.window_fill);
+        tip.rect_stroke(card, 10.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+        tip.circle_filled(card.min + Vec2::new(20.0, 21.0), 5.0, col);
+        tip.text(card.min + Vec2::new(34.0, 21.0), Align2::LEFT_CENTER, &o.name, name_f, v.strong_text_color());
+        let mut y = card.top() + 44.0;
+        for (label, val) in rows {
+            tip.text(Pos2::new(card.left() + 14.0, y), Align2::LEFT_CENTER, label, row_f.clone(), v.weak_text_color());
+            tip.text(Pos2::new(card.left() + 14.0 + label_w, y), Align2::LEFT_CENTER, val, row_f.clone(), ink);
+            y += 19.0;
+        }
+        tip.line_segment(
+            [Pos2::new(card.left() + 14.0, y + 2.0), Pos2::new(card.right() - 14.0, y + 2.0)],
+            Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color),
+        );
+        tip.text(Pos2::new(card.left() + 14.0, y + 15.0), Align2::LEFT_CENTER, hint, small_f, v.weak_text_color());
+    }
+    let shown = orbs.iter().position(|o| app.ov_sel.as_deref() == Some(o.name.as_str()));
+    if let Some(k) = shown {
+        let text = describe(&orbs[k]);
+        let font = FontId::proportional(13.0);
+        let size = p.layout_no_wrap(text.clone(), font.clone(), ink).size();
+        let at = Pos2::new(c.x, scene.bottom() - 66.0);
+        let pill = egui::Rect::from_center_size(at, size + Vec2::new(24.0, 12.0));
+        p.rect_filled(pill, 8.0, v.window_fill.gamma_multiply(0.92));
+        p.rect_stroke(pill, 8.0, Stroke::new(1.0, heat(orbs[k].cpu)), egui::StrokeKind::Inside);
+        p.text(at, Align2::CENTER_CENTER, text, font, v.strong_text_color());
+    }
+    if let Some(o) = orbs.iter().find(|o| app.ov_sel.as_deref() == Some(o.name.as_str())) {
+        let (pid, w, h) = (o.pid, 150.0, 28.0);
+        let y = scene.bottom() - 42.0;
+        let show = egui::Rect::from_min_size(Pos2::new(c.x - w - 5.0, y), Vec2::new(w, h));
+        let end = egui::Rect::from_min_size(Pos2::new(c.x + 5.0, y), Vec2::new(w, h));
+        if ui.put(show, egui::Button::new("Show in Processes")).clicked() {
+            app.show_process(pid);
+        }
+        if ui
+            .put(end, egui::Button::new(RichText::new("End task").color(HOT_C)))
+            .on_hover_text("Ends this program's largest process at once. Unsaved work in it is lost.")
+            .clicked()
+        {
+            actions.push(Action::EndTask(pid, false));
+            app.ov_sel = None;
+        }
+    }
+
+    // The filter: ready for typing whenever you arrive here, and whenever nothing else is.
+    let field = egui::Rect::from_center_size(Pos2::new(c.x, scene.top() + 62.0), Vec2::new(250.0, 26.0));
+    let fr = ui.put(
+        field,
+        egui::TextEdit::singleline(&mut app.ov_filter).id(filter_id).hint_text("filter programs"),
+    );
+    let frame_nr = ui.ctx().cumulative_frame_nr();
+    let arrived = frame_nr > app.ov_frame + 1;
+    app.ov_frame = frame_nr;
+    if !MODAL.load(Ordering::Relaxed) && (arrived || ui.memory(|m| m.focused().is_none())) {
+        fr.request_focus();
+    }
+    if app.ov_sel.is_none() {
+        ui.painter_at(scene).text(
+            Pos2::new(c.x, scene.bottom() - 14.0),
+            Align2::CENTER_CENTER,
+            "Type to filter  ·  arrows move  ·  Enter shows details  ·  drag to turn",
+            FontId::proportional(11.0),
+            v.weak_text_color(),
+        );
+    }
+    if escape {
+        if app.ov_filter.is_empty() {
+            app.ov_sel = None;
+        } else {
+            app.ov_filter.clear();
+        }
+    }
+    if enter
+        && let Some(o) = cur.map(|k| &orbs[k]).or(orbs.first())
+    {
+        let pid = o.pid;
+        app.show_process(pid);
+    }
+
+    if let Some((tab, section)) = go {
+        if tab == Tab::Performance {
+            app.perf_sel = section;
+            app.cpu_cores_view = cores_view;
+        }
+        app.set_tab(tab);
+    }
+}
+
+/// A history drawn as a ribbon with depth, standing in a box with a floor and a back wall.
+/// With two series the first stands behind the second.
+fn plot3d(p: &egui::Painter, rect: egui::Rect, series: &[(&History, Color32)], max: f32, grid: Color32) {
+    let depth = (rect.height() * 0.24).clamp(8.0, 20.0);
+    let lean = Vec2::new(depth, -depth * 0.55);
+    // The front face of the box; the back wall is the same shape moved by `lean`.
+    let front = egui::Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() - lean.y),
+        Pos2::new(rect.right() - lean.x, rect.bottom()),
+    );
+    let line = Stroke::new(1.0, grid);
+    for k in 0..=2 {
+        let y = front.bottom() - front.height() * k as f32 / 2.0;
+        p.line_segment([Pos2::new(front.left(), y) + lean, Pos2::new(front.right(), y) + lean], line);
+    }
+    for k in 0..=4 {
+        let x = front.left() + front.width() * k as f32 / 4.0;
+        let foot = Pos2::new(x, front.bottom());
+        p.line_segment([foot, foot + lean], line);
+        p.line_segment([foot + lean, Pos2::new(x, front.top()) + lean], line);
+    }
+    p.line_segment([front.left_bottom(), front.right_bottom()], line);
+
+    let max = max.max(f32::EPSILON);
+    let step = front.width() / (HIST as f32 - 1.0);
+    let lanes = series.len().max(1) as f32;
+    for (lane, (h, color)) in series.iter().enumerate() {
+        let n = h.len();
+        if n < 2 {
+            continue;
+        }
+        // Each series has its own lane of the depth, the first one furthest back.
+        let near = lean * ((lanes - 1.0 - lane as f32) / lanes);
+        let far = lean * ((lanes - lane as f32) / lanes);
+        let pts: Vec<Pos2> = h
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                Pos2::new(
+                    front.right() - (n - 1 - i) as f32 * step,
+                    front.bottom() - (v.clamp(0.0, max) / max) * front.height(),
+                )
+            })
+            .collect();
+        let mut top = egui::Mesh::default();
+        let mut face = egui::Mesh::default();
+        for (i, q) in pts.iter().enumerate() {
+            // The top catches more light where the line climbs.
+            let rise = if i > 0 { (pts[i - 1].y - q.y) / step } else { 0.0 };
+            let shade = mix(*color, Color32::WHITE, (0.12 + rise * 0.25).clamp(0.0, 0.45)).gamma_multiply(0.80);
+            top.colored_vertex(*q + near, shade);
+            top.colored_vertex(*q + far, shade.gamma_multiply(0.75));
+            face.colored_vertex(*q + near, color.gamma_multiply(0.42));
+            face.colored_vertex(Pos2::new(q.x, front.bottom()) + near, color.gamma_multiply(0.06));
+            if i > 0 {
+                let b = i as u32 * 2;
+                for m in [&mut top, &mut face] {
+                    m.add_triangle(b - 2, b - 1, b);
+                    m.add_triangle(b - 1, b, b + 1);
+                }
+            }
+        }
+        p.add(Shape::mesh(top));
+        p.add(Shape::mesh(face));
+        // The cut end at the newest moment.
+        if let Some(last) = pts.last() {
+            let foot = Pos2::new(last.x, front.bottom());
+            p.add(Shape::convex_polygon(
+                vec![*last + near, *last + far, foot + far, foot + near],
+                color.gamma_multiply(0.30),
+                Stroke::NONE,
+            ));
+        }
+        p.add(Shape::line(pts.iter().map(|q| *q + far).collect(), Stroke::new(1.0, color.gamma_multiply(0.55))));
+        p.add(Shape::line(pts.iter().map(|q| *q + near).collect(), Stroke::new(1.6, *color)));
+    }
+}
+
+/// One tower per logical core on a tilted board: height and colour are its load.
+fn cores3d(p: &egui::Painter, rect: egui::Rect, cores: &[f32], track: Color32) {
+    let n = cores.len().max(1);
+    let cols = ((n as f32 * 2.0).sqrt().ceil() as usize).clamp(1, n);
+    let rows = n.div_ceil(cols);
+    let span = (cols + rows) as f32;
+    let tall = rect.height() * 0.30;
+    let hw = (rect.width() / span).min((rect.height() - tall) / (span * 0.42));
+    let hh = hw * 0.42;
+    // The board's back corner, so the whole diamond is centred in the card.
+    let origin = Pos2::new(
+        rect.center().x + (rows as f32 - cols as f32) * hw / 2.0,
+        rect.bottom() - span * hh,
+    );
+    let at = |i: f32, j: f32| Pos2::new(origin.x + (i - j) * hw, origin.y + (i + j) * hh);
+    let mut order: Vec<usize> = (0..cores.len()).collect();
+    order.sort_by_key(|k| k % cols + k / cols);
+    for k in order {
+        let (i, j) = ((k % cols) as f32, (k / cols) as f32);
+        let load = cores[k].clamp(0.0, 100.0);
+        let col = mix(track, heat(load), 0.30 + load / 100.0 * 0.70);
+        let up = Vec2::new(0.0, -(3.0 + load / 100.0 * tall));
+        let inset = 0.12;
+        let (a, b, c, d) = (
+            at(i + inset, j + inset),
+            at(i + 1.0 - inset, j + inset),
+            at(i + 1.0 - inset, j + 1.0 - inset),
+            at(i + inset, j + 1.0 - inset),
+        );
+        let dark = |f: f32| mix(col, Color32::BLACK, f);
+        p.add(Shape::convex_polygon(vec![d, c, c + up, d + up], dark(0.30), Stroke::NONE));
+        p.add(Shape::convex_polygon(vec![b, c, c + up, b + up], dark(0.48), Stroke::NONE));
+        p.add(Shape::convex_polygon(
+            vec![a + up, b + up, c + up, d + up],
+            mix(col, Color32::WHITE, 0.12),
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// A ring gauge lying back, with thickness: the lit arc is `frac` of the way round.
+fn donut3d(p: &egui::Painter, c: Pos2, rx: f32, frac: f32, color: Color32, track: Color32, width: f32) {
+    let ry = rx * 0.52;
+    let thick = (rx * 0.24).round().max(3.0) as i32;
+    let frac = frac.clamp(0.0, 1.0);
+    let arc = |from: f32, to: f32, drop: f32| -> Vec<Pos2> {
+        let n = (((to - from) * 72.0).ceil() as usize).max(1);
+        (0..=n)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + (from + (to - from) * i as f32 / n as f32) * std::f32::consts::TAU;
+                Pos2::new(c.x + rx * a.cos(), c.y + ry * a.sin() + drop)
+            })
+            .collect()
+    };
+    // The wall first, from the bottom up, then the lit top.
+    for layer in (0..=thick).rev() {
+        let side = layer > 0;
+        let shade = |col: Color32| if side { mix(col, Color32::BLACK, 0.45) } else { col };
+        p.add(Shape::line(arc(0.0, 1.0, layer as f32), Stroke::new(width, shade(track))));
+        if frac > 0.0 {
+            p.add(Shape::line(arc(0.0, frac, layer as f32), Stroke::new(width, shade(color))));
+        }
+    }
 }

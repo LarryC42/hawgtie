@@ -1,72 +1,127 @@
-# hogtie
+<h1 align="center">
+  <img src="hogtie.ico" width="56" alt=""><br>
+  hogtie
+</h1>
 
-A lightweight Windows task manager replacement written in Rust with egui (eframe, glow renderer).
+<p align="center"><b>Every runaway program, roped and tied.</b><br>
+A Windows Task Manager replacement that shows more, asks less of your PC, and looks like it enjoys its job.</p>
+
+![The Overview tab: a live 3D map of every running program around the PC's core, with cards for CPU, cores, GPU, network, memory, disk, services and startup](docs/img/readme/overview.png)
+
+hogtie is one small executable written in Rust with [egui](https://github.com/emilk/egui). It needs no installer and no background service, and nothing leaves your PC unless you press a button that says so.
+
+## What you get
+
+| Tab | What it is for |
+|---|---|
+| **Overview** | The whole PC on one screen. Every program is a body in a live 3D map: size is memory, colour is CPU, and its electrons speed up as it works. |
+| **Processes** | Every process, with far more columns than Task Manager, a details panel, and local safety checks. |
+| **Performance** | CPU, memory, GPU, disk and network graphs with real scales and the time of day on every grid line. |
+| **Services** | Every Windows service: start, stop, restart, and jump to the process that hosts it. |
+| **Startup** | Everything that starts when you sign in, from the registry, the Startup folders and scheduled tasks. |
+
+## Overview
+
+- **Type to filter.** The filter box is ready the moment the tab opens. Only matching programs stay on the map.
+- **Arrow keys** move between programs. **Enter** opens the selected one in Processes with its details.
+- **Point** at a program for its process count, memory and CPU. **Click** it to select, then show it in Processes or end it.
+- **Drag** the map to turn it. The orbits pause while you point, so your target holds still.
+- **Click a card** to open that part of the PC: CPU, each core, GPU, network, memory, disk, services or startup.
+
+## Performance
+
+![The Performance tab: a CPU graph with a percent scale and clock times, a bar of the programs using the CPU, and thumbnails for memory, GPU, disk and network](docs/img/readme/performance.png)
+
+- Values up the side in the section's own unit: percent, gigabytes, or a rate such as MB/s.
+- The time of day under each grid line, so you can say when a spike happened.
+- A bar under the CPU, memory and disk graphs showing which programs are using that resource. Click a segment to go to the program.
+- One graph per logical core, memory broken down by kind, and the model of each processor, disk, graphics card and network adapter.
+
+## Processes
+
+![The Processes tab: a sortable process list with a details panel underneath](docs/img/processes.png)
+
+- Sort by any column, filter by name, path, command line or PID, and switch between your own processes and everyone's.
+- Optional columns for threads, GPU use, GPU memory, disk rate, owner and more.
+- A details panel for the selected process: command line, executable, parent and children.
+- **Is this program safe?** Check the publisher's signature and compute the SHA-256 on your own PC. A VirusTotal lookup or a web search happens only when you press its button.
+- **Freeze** (`Alt+F`) holds the list still while you read it.
+- End a task with `Alt+Delete`, or right-click for a radial menu: end task, end the whole tree, open the file's folder, copy the path.
+- The selected row stays where it is on screen while the list updates around it.
+
+## Services and Startup
+
+| | |
+|---|---|
+| ![The Services tab](docs/img/services.png) | ![The Startup tab](docs/img/startup.png) |
+
+- **Services:** state, start type, account and hosting process for every service. Right-click to start, stop or restart one.
+- **Startup:** enable or disable an entry, start or stop its program now, or open its location. A rocket in the process list marks programs that started at sign-in.
+
+## Built-in help
+
+Press `F1` for the full manual inside the app: eight tutorials from first look to advanced use, and a reference page for every feature. The same pages are in this repository.
+
+- [Welcome](docs/index.md)
+- **Tutorials:** [first five minutes](docs/tutorials/01-first-look.md) · [stop a runaway program](docs/tutorials/02-runaway-program.md) · [find what is slowing your PC](docs/tutorials/03-what-is-slow.md) · [is this program safe?](docs/tutorials/04-is-it-safe.md) · [faster startup](docs/tutorials/05-faster-startup.md) · [services](docs/tutorials/06-services.md) · [keyboard only](docs/tutorials/07-keyboard-only.md) · [use it from Claude](docs/tutorials/08-claude-mcp.md)
+- **Reference:** [window](docs/reference/window.md) · [overview](docs/reference/overview.md) · [processes](docs/reference/processes.md) · [details and safety checks](docs/reference/details.md) · [performance](docs/reference/performance.md) · [services](docs/reference/services.md) · [startup](docs/reference/startup.md) · [shortcuts](docs/reference/shortcuts.md) · [MCP server](docs/reference/mcp.md) · [privacy and limits](docs/reference/privacy.md) · [licenses](docs/reference/licenses.md)
+
+![The About box: a wrangler ropes a runaway program](docs/img/about.png)
+
+## Privacy
+
+- hogtie makes no network connection on its own.
+- Signature checks and file hashes run on your PC.
+- A VirusTotal lookup sends only the file's SHA-256. A web search sends only the program's name. Each happens only when you press its button, and opens in your browser.
+
+Details are in [privacy and limits](docs/reference/privacy.md).
+
+## Light on resources
+
+- It samples only at the speed you choose (0.5 s to 5 s) and collects only what the visible tab needs.
+- Minimized, it stops sampling and stops drawing.
+- Lists lay out only the rows on screen.
+- On the test machine it uses about 110 MB of memory and under 1% of the processor, and shows its own use in the status bar so you can check.
 
 ## Build and run
 
+You need Windows 10 or 11 and the [Rust toolchain](https://rustup.rs).
+
 ```powershell
 cargo build --release
+```
+
+```powershell
 .\target\release\hogtie.exe
 ```
 
-## What it shows
+`build.cmd` does the same and copies `hogtie.exe` to the project root.
 
-**Processes**
-- Name, PID, parent PID, status, CPU %, working set, virtual size, disk read/s and write/s, runtime, user, full path.
-- Search by name, path, command line or PID. Sort by any column. Tree view shows parent/child hierarchy.
-- Hover a name for its full command line. Rows at or above 20% / 50% CPU are coloured.
-- Right-click or toolbar: End task, End process tree, Open file location, Copy path, Copy command line. Delete key ends the selected task.
+### Start-up options
 
-**Performance**
-- CPU: overall graph, one graph per logical core, model, base clock.
-- Memory: in use, available, cached, committed / limit, paged and non-paged kernel pools, free, swap.
-- Network: per-interface receive/send graphs and rates, totals, error counts.
-- Disks: per-volume capacity, file system, SSD/HDD.
-- System line: OS, host, uptime, process/thread/handle counts.
+| Option | Does |
+|---|---|
+| `--theme light` or `--theme dark` | Starts in that theme. |
+| `--tab overview`, `processes`, `performance`, `services` or `startup` | Opens on that tab. `performance:memory` opens a section of Performance. |
+| `--mcp` | Runs as an MCP server with no window. |
+| `--mcp --show` | Runs as an MCP server and shows the window. |
 
-**Footer** on every tab: machine CPU, memory, process count, threads, handles, uptime, and this monitor's own CPU and memory.
+## Use it from an AI assistant
 
-## Resource design
-
-- Samples only at the chosen interval (0.5 s, 1 s, 2 s, 5 s). The repaint is scheduled for the next sample, so the app is otherwise idle.
-- The full process list is only collected while the Processes tab is visible.
-- Minimized: no sampling and no scheduled repaints.
-- Table rows are virtualised: only visible rows are laid out.
-- Own CPU and memory are read with two Win32 calls, not by enumerating processes.
-- Release profile: thin LTO, one codegen unit, stripped, abort on panic.
-- Uses the glow (OpenGL) renderer. eframe's default wgpu backend used about 280 MB for an empty window on the test machine; glow used about 130 MB.
-
-## Limitations
-
-- Per-process GPU, GPU memory, network, and thread counts are not shown. The data sources (sysinfo, Win32 basics) don't expose them cheaply; they would need ETW/PDH/DXGI.
-- No Services or Startup tabs yet.
-- Windows reports every process status as "Runnable" through sysinfo, so that column is not very informative.
-- Protected system processes cannot be ended; the app reports access denied.
-- It does not replace the Ctrl+Shift+Esc shortcut. Windows binds that to the built-in Task Manager.
-
-## Use it from an AI assistant (MCP)
-
-The same binary runs as a headless MCP server over stdin/stdout:
+The same executable is a read-only [MCP](https://modelcontextprotocol.io) server, so an assistant such as Claude can answer "what is using my memory?" from live data.
 
 ```powershell
-.\target\release\hogtie.exe --mcp          # server only, no window
-.\target\release\hogtie.exe --mcp --show   # server and the window
+.\target\release\hogtie.exe --mcp
 ```
 
-The project's `.mcp.json` registers it for Claude Code. Tools:
+It can list processes, services and startup entries, summarise the system, and check a file's signature and hash. It cannot end a process or change a setting. See the [MCP reference](docs/reference/mcp.md).
 
-- `system_summary`, `list_processes` (sort by CPU, memory, GPU, GPU memory, disk or threads), `process_details` (command line, current directory, executable, parent, children, I/O totals)
-- `check_signature` and `hash_file` run locally on the executable. `hash_file` returns a VirusTotal URL but does not contact VirusTotal.
-- `search_url` returns a web search URL from the file name only. Nothing is fetched.
-- `list_services`, `list_startup`
+## Limits
 
-The MCP server does not kill processes or change settings.
+- Per-process network use is not shown. Windows only provides it through tracing that needs administrator rights.
+- Protected system processes cannot be ended. hogtie reports that access was denied.
+- `Ctrl+Shift+Esc` still opens the built-in Task Manager. Windows reserves that shortcut.
 
-## Process and startup details (added)
+## Credits
 
-- Per process: threads, child count, GPU engine %, GPU dedicated memory, current directory, lifetime disk totals. Optional columns from the Columns menu.
-- Details panel for the selected process: command line, executable path, parent, children, and buttons to open the file location, check the Authenticode signature, compute SHA-256, open a VirusTotal lookup for that hash, or search the web for the program name.
-- Services tab: all Windows services (read-only) with state, start type, PID, account and binary path.
-- Startup tab: Run and RunOnce keys (user and machine), Startup folders, and logon/boot scheduled tasks, with the enabled state from StartupApproved.
-
-Not available: per-process network throughput needs ETW tracing (admin), so it is not shown. Status is always "Runnable" because sysinfo does not expose the real thread state on Windows.
+Built with [egui](https://github.com/emilk/egui), [sysinfo](https://github.com/GuillaumeGomez/sysinfo) and [Phosphor Icons](https://phosphoricons.com). The About box photographs were made with AI. Every component and its licence is listed in [licenses](docs/reference/licenses.md).
