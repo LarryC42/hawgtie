@@ -162,3 +162,147 @@ fn start_name(s: u32) -> &'static str {
 pub fn list() -> Vec<ServiceInfo> {
     Vec::new()
 }
+
+/// A control action on a service, from the buttons or the F-key shortcuts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Start,
+    Stop,
+    Pause,
+    Resume,
+    Restart,
+}
+
+impl Op {
+    fn done(self) -> &'static str {
+        match self {
+            Op::Start => "Started",
+            Op::Stop => "Stopped",
+            Op::Pause => "Paused",
+            Op::Resume => "Resumed",
+            Op::Restart => "Restarted",
+        }
+    }
+}
+
+/// Runs a control action on one service. Most services need administrator rights.
+#[cfg(windows)]
+pub fn control(name: &str, op: Op) -> Result<String, String> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
+    };
+    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: every handle is null-checked before use and closed on every path.
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(format!(
+                "cannot reach the service manager ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let access = SERVICE_START | SERVICE_STOP | SERVICE_PAUSE_CONTINUE | SERVICE_QUERY_STATUS;
+        let svc = OpenServiceW(scm, wname.as_ptr(), access);
+        if svc.is_null() {
+            let e = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            return Err(format!(
+                "cannot open the service ({e}). Run hogtie as administrator."
+            ));
+        }
+        let result = run_op(svc, op);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        result.map(|_| format!("{} {name}.", op.done()))
+    }
+}
+
+#[cfg(windows)]
+unsafe fn run_op(
+    svc: windows_sys::Win32::System::Services::SC_HANDLE,
+    op: Op,
+) -> Result<(), String> {
+    use windows_sys::Win32::System::Services::{
+        SERVICE_CONTROL_CONTINUE, SERVICE_CONTROL_PAUSE,
+    };
+    unsafe {
+        match op {
+            Op::Start => start(svc),
+            Op::Stop => stop(svc),
+            Op::Pause => send(svc, SERVICE_CONTROL_PAUSE),
+            Op::Resume => send(svc, SERVICE_CONTROL_CONTINUE),
+            Op::Restart => {
+                stop(svc)?;
+                start(svc)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn send(svc: windows_sys::Win32::System::Services::SC_HANDLE, control: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Services::{ControlService, SERVICE_STATUS};
+    let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { ControlService(svc, control, &mut st) } == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+unsafe fn start(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Result<(), String> {
+    use windows_sys::Win32::System::Services::StartServiceW;
+    const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+    if unsafe { StartServiceW(svc, 0, std::ptr::null()) } != 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) {
+        Ok(())
+    } else {
+        Err(e.to_string())
+    }
+}
+
+#[cfg(windows)]
+unsafe fn stop(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Result<(), String> {
+    use windows_sys::Win32::System::Services::{SERVICE_CONTROL_STOP, SERVICE_STOPPED};
+    if unsafe { current_state(svc) } == Some(SERVICE_STOPPED) {
+        return Ok(());
+    }
+    unsafe { send(svc, SERVICE_CONTROL_STOP)? };
+    // Wait up to 30 s for the service to finish stopping.
+    for _ in 0..120 {
+        if unsafe { current_state(svc) } == Some(SERVICE_STOPPED) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("it did not stop within 30 seconds".into())
+}
+
+#[cfg(windows)]
+unsafe fn current_state(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> Option<u32> {
+    use windows_sys::Win32::System::Services::{
+        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
+    };
+    let mut sp: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            &mut sp as *mut SERVICE_STATUS_PROCESS as *mut u8,
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    (ok != 0).then_some(sp.dwCurrentState)
+}
+
+#[cfg(not(windows))]
+pub fn control(_name: &str, _op: Op) -> Result<String, String> {
+    Err("service control is only available on Windows".into())
+}

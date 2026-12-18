@@ -76,8 +76,11 @@ pub struct Sampler {
     last_proc: Instant,
     last_net: Instant,
     last_disk: Instant,
+    disk_rate: Option<crate::winsys::DiskRate>,
 
     // ---- latest values, read by the UI ----
+    /// System-wide disk throughput, bytes per second (reads plus writes).
+    pub disk_bps: f64,
     pub cpu_total: f32,
     pub cpu_cores: Vec<f32>,
     pub cpu_brand: String,
@@ -153,6 +156,8 @@ impl Sampler {
             last_proc: now,
             last_net: now,
             last_disk: now,
+            disk_rate: crate::winsys::DiskRate::new(),
+            disk_bps: 0.0,
             cpu_total: 0.0,
             cpu_cores: Vec::new(),
             cpu_mhz: 0,
@@ -192,6 +197,11 @@ impl Sampler {
         self.swap_total = self.sys.total_swap();
         self.swap_used = self.sys.used_swap();
         self.perf = winsys::perf_info().unwrap_or_default();
+        self.disk_bps = self
+            .disk_rate
+            .as_mut()
+            .and_then(|d| d.sample())
+            .unwrap_or(0.0);
         self.uptime = System::uptime().unwrap_or(0);
 
         // Network counters are deltas since the previous refresh, so refresh every tick.

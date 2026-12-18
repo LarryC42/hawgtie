@@ -134,3 +134,91 @@ pub fn thread_counts() -> std::collections::HashMap<u32, u32> {
 pub fn thread_counts() -> std::collections::HashMap<u32, u32> {
     Default::default()
 }
+
+/// System-wide disk throughput (reads plus writes, bytes per second) from the PDH
+/// counter `PhysicalDisk(_Total)\Disk Bytes/sec`. Rate counters need two samples,
+/// so the first collection only primes the query.
+#[cfg(windows)]
+pub struct DiskRate {
+    query: usize,
+    counter: usize,
+}
+
+#[cfg(windows)]
+impl DiskRate {
+    pub fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Performance::{
+            PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+            PdhOpenQueryW,
+        };
+        let path: Vec<u16> = r"\PhysicalDisk(_Total)\Disk Bytes/sec"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: PDH writes the handles on success; the query is closed on the failure path.
+        unsafe {
+            let mut query: PDH_HQUERY = std::mem::zeroed();
+            let mut counter: PDH_HCOUNTER = std::mem::zeroed();
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            PdhCollectQueryData(query);
+            Some(Self {
+                query: query as usize,
+                counter: counter as usize,
+            })
+        }
+    }
+
+    /// Bytes per second since the previous call, or None when PDH has no valid data.
+    pub fn sample(&mut self) -> Option<f64> {
+        use windows_sys::Win32::System::Performance::{
+            PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+            PdhCollectQueryData, PdhGetFormattedCounterValue,
+        };
+        // SAFETY: the query and counter are opened in `new` and closed only in `drop`.
+        unsafe {
+            if PdhCollectQueryData(self.query as _) != 0 {
+                return None;
+            }
+            let mut value: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+            let mut ty = 0u32;
+            if PdhGetFormattedCounterValue(self.counter as _, PDH_FMT_DOUBLE, &mut ty, &mut value)
+                != 0
+            {
+                return None;
+            }
+            if value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA {
+                return None;
+            }
+            Some(value.Anonymous.doubleValue)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DiskRate {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from PdhOpenQueryW and is closed exactly once.
+        unsafe {
+            windows_sys::Win32::System::Performance::PdhCloseQuery(self.query as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct DiskRate;
+
+#[cfg(not(windows))]
+impl DiskRate {
+    pub fn new() -> Option<Self> {
+        None
+    }
+    pub fn sample(&mut self) -> Option<f64> {
+        None
+    }
+}

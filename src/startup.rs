@@ -126,6 +126,52 @@ fn folder_items() -> Vec<StartupItem> {
     out
 }
 
+/// Turns a Run-key or Startup-folder entry on or off, the way Task Manager does: a value in
+/// StartupApproved (first byte 0x02 = enabled, 0x03 = disabled). Takes effect at the next sign-in.
+/// Scheduled tasks and RunOnce entries have no such switch here.
+pub fn set_enabled(item: &StartupItem, on: bool) -> Result<(), String> {
+    let (hkey, approval) = match (item.scope, item.source) {
+        ("User", "Registry Run") => (HKEY_CURRENT_USER, APPROVED_RUN),
+        ("All users", "Registry Run" | "Registry Run (32-bit)") => {
+            (HKEY_LOCAL_MACHINE, APPROVED_RUN)
+        }
+        ("User", "Startup folder") => (HKEY_CURRENT_USER, APPROVED_FOLDER),
+        ("All users", "Startup folder") => (HKEY_LOCAL_MACHINE, APPROVED_FOLDER),
+        _ => return Err("This kind of entry cannot be turned on or off here.".into()),
+    };
+    // Folder entries are keyed by file name, registry entries by value name.
+    let name = if item.source == "Startup folder" {
+        std::path::Path::new(&item.command)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .ok_or("No file name for this entry.")?
+    } else {
+        item.name.clone()
+    };
+    let (key, _) = RegKey::predef(hkey)
+        .create_subkey(approval)
+        .map_err(|e| format!("Could not open StartupApproved: {e}"))?;
+    let mut bytes = vec![0u8; 12];
+    bytes[0] = if on { 0x02 } else { 0x03 };
+    if !on {
+        // A disabled entry records when it was turned off, as a Windows FILETIME.
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let filetime = (secs + 11_644_473_600) * 10_000_000;
+        bytes[4..12].copy_from_slice(&filetime.to_le_bytes());
+    }
+    key.set_raw_value(
+        &name,
+        &winreg::RegValue {
+            vtype: winreg::enums::RegType::REG_BINARY,
+            bytes: bytes.into(),
+        },
+    )
+    .map_err(|e| format!("Could not write {name}: {e}"))
+}
+
 /// Registry and folder entries; cheap, so it can refresh often.
 pub fn quick_items() -> Vec<StartupItem> {
     let mut v = registry_items();

@@ -1,4 +1,4 @@
-//! Application state, the sampling schedule, background jobs, and the process-table view model.
+//! Application state, the sampling schedule, background jobs, and the view models for the tables.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -10,7 +10,7 @@ use eframe::egui;
 use crate::history::History;
 use crate::lookup;
 use crate::sampler::{ProcRow, Sampler};
-use crate::services::{self, ServiceInfo};
+use crate::services::{self, Op, ServiceInfo};
 use crate::startup::{self, StartupItem};
 
 /// Samples kept per graph (about two minutes at the default 1 s interval).
@@ -41,15 +41,14 @@ pub enum Col {
     Vmem,
     Gpu,
     GpuMem,
-    DiskRead,
-    DiskWrite,
+    Disk,
     Runtime,
     User,
     Path,
 }
 
 /// Every process-table column, in display order.
-pub const ALL_COLS: [Col; 16] = [
+pub const ALL_COLS: [Col; 15] = [
     Col::Name,
     Col::Pid,
     Col::Parent,
@@ -61,21 +60,35 @@ pub const ALL_COLS: [Col; 16] = [
     Col::Vmem,
     Col::Gpu,
     Col::GpuMem,
-    Col::DiskRead,
-    Col::DiskWrite,
+    Col::Disk,
     Col::Runtime,
     Col::User,
     Col::Path,
 ];
 
+/// Columns that always show, because their filter boxes are the way to find processes.
+pub const LOCKED_COLS: [Col; 3] = [Col::Name, Col::Pid, Col::Status];
+
+/// Columns with a filter box under their heading, in the order `App::pfilt` stores them.
+pub const PROC_FILTERS: [Col; 3] = LOCKED_COLS;
+
+/// Service table columns (headings), in display order. Each has a filter box.
+pub const SVC_COLS: [&str; 7] = [
+    "Display name",
+    "Service",
+    "State",
+    "Start type",
+    "PID",
+    "Account",
+    "Binary path",
+];
+
 /// Columns shown when the app starts; the rest can be turned on from the Columns menu.
 pub fn default_visible() -> HashSet<Col> {
     use Col::*;
-    [
-        Name, Pid, Status, Threads, Cpu, Mem, Gpu, DiskRead, DiskWrite, Runtime,
-    ]
-    .into_iter()
-    .collect()
+    [Name, Pid, Status, User, Threads, Cpu, Mem, Gpu, Disk, Runtime]
+        .into_iter()
+        .collect()
 }
 
 /// Lookups the details panel runs on a background thread.
@@ -100,36 +113,87 @@ pub struct App {
     // Graph history.
     pub h_cpu: History,
     pub h_mem: History,
+    pub h_disk: History,
     pub h_cores: Vec<History>,
     pub h_net: HashMap<String, NetHist>,
+    /// Performance tab: show per-core graphs instead of the summary graph.
+    pub cpu_cores_view: bool,
+    pub h_gpu: History,
+    /// Sum of per-process GPU engine use, percent (may exceed 100 across engines).
+    pub gpu_total: f32,
+    /// Sum of per-process dedicated GPU memory, bytes.
+    pub gpu_mem_total: u64,
+    /// Performance tab: the selected section (index into its list) and the section filter.
+    pub perf_sel: usize,
+    pub perf_filter: String,
+    /// Right-click radial menu on a process: where it opened, and which process.
+    pub proc_menu: Option<(egui::Pos2, u32)>,
+    /// Columns popup open, and the highlighted row in it.
+    pub show_columns: bool,
+    pub cols_cursor: usize,
+    /// Text of the New process dialog while it is open.
+    pub new_proc: Option<String>,
+    /// Set by keyboard moves so the table scrolls the new selection into view.
+    pub scroll_req: Option<usize>,
+    /// Index of the first row the process table showed, and how many rows fit, last frame.
+    pub table_top: usize,
+    pub table_vis: usize,
 
     // Process table.
-    pub filter: String,
+    /// Filter text for Name, PID and Status (see `PROC_FILTERS`).
+    pub pfilt: [String; 3],
+    /// Which process filter box has focus; one of them always does.
+    pub pfocus: usize,
     pub sort: Col,
     pub sort_desc: bool,
     pub tree: bool,
+    /// Show only processes run by the current Windows account.
+    pub mine_only: bool,
     pub visible: HashSet<Col>,
     /// Indices into `s.procs` in display order, with tree depth.
     pub view: Vec<(usize, u16)>,
     pub view_dirty: bool,
+    /// Always set while there is at least one process to show.
     pub selected: Option<u32>,
 
-    // Services and startup.
+    // Services.
     pub services: Vec<ServiceInfo>,
     last_services: Option<Instant>,
+    /// One filter per column in `SVC_COLS`.
+    pub svc_filt: [String; 7],
+    pub svc_focus: usize,
+    pub svc_sort: usize,
+    pub svc_desc: bool,
+    /// Always set while there is at least one visible service.
+    pub svc_sel: Option<String>,
+    /// Right-click menu on a service: where it opened, and which service it is for.
+    pub svc_menu: Option<(egui::Pos2, String)>,
+    svc_job: Option<(String, JoinHandle<Result<String, String>>)>,
+
+    // Startup.
     pub startup_items: Vec<StartupItem>,
     pub startup_tasks: Vec<StartupItem>,
     tasks_job: Option<JoinHandle<Vec<StartupItem>>>,
     last_startup: Option<Instant>,
     last_tasks: Option<Instant>,
-    /// Filter text shared by the Services and Startup tabs.
-    pub list_filter: String,
+    pub startup_filt: [String; 6],
+    pub startup_focus: usize,
+    /// Selected startup entry, as "name|command".
+    pub startup_sel: Option<String>,
 
     // Details-panel lookups.
     pub results: HashMap<(u32, Lookup), String>,
     jobs: Vec<(u32, Lookup, JoinHandle<String>)>,
 
     pub msg: String,
+    /// About box open, and its icon once loaded.
+    pub about_open: bool,
+    pub about_icon: Option<eframe::egui::TextureHandle>,
+    /// Hardware names and specs, read once in the background at start-up.
+    pub hw: crate::hardware::Hardware,
+    hw_job: Option<JoinHandle<crate::hardware::Hardware>>,
+    /// Title-bar state (move and resize keys) from kit-shell.
+    pub chrome: kit_shell::frame::Chrome,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -146,27 +210,57 @@ impl App {
             last_tick: Instant::now(),
             h_cpu: History::new(HIST),
             h_mem: History::new(HIST),
+            h_disk: History::new(HIST),
             h_cores: Vec::new(),
             h_net: HashMap::new(),
-            filter: String::new(),
-            sort: Col::Cpu,
-            sort_desc: true,
+            cpu_cores_view: false,
+            h_gpu: History::new(HIST),
+            gpu_total: 0.0,
+            gpu_mem_total: 0,
+            perf_sel: 0,
+            perf_filter: String::new(),
+            proc_menu: None,
+            show_columns: false,
+            cols_cursor: 0,
+            new_proc: None,
+            scroll_req: None,
+            table_top: 0,
+            table_vis: 0,
+            pfilt: Default::default(),
+            pfocus: 0,
+            sort: Col::Name,
+            sort_desc: false,
             tree: false,
+            mine_only: false,
             visible: default_visible(),
             view: Vec::new(),
             view_dirty: true,
             selected: None,
             services: Vec::new(),
             last_services: None,
+            svc_filt: Default::default(),
+            svc_focus: 0,
+            svc_sort: 0,
+            svc_desc: false,
+            svc_sel: None,
+            svc_menu: None,
+            svc_job: None,
             startup_items: Vec::new(),
             startup_tasks: Vec::new(),
             tasks_job: None,
             last_startup: None,
             last_tasks: None,
-            list_filter: String::new(),
+            startup_filt: Default::default(),
+            startup_focus: 0,
+            startup_sel: None,
             results: HashMap::new(),
             jobs: Vec::new(),
             msg: String::new(),
+            about_open: false,
+            about_icon: None,
+            hw: Default::default(),
+            hw_job: Some(std::thread::spawn(crate::hardware::load)),
+            chrome: Default::default(),
         }
     }
 
@@ -200,11 +294,17 @@ impl App {
                     self.last_tasks = Some(now);
                 }
             }
-            Tab::Performance => {}
+            Tab::Performance => {
+                self.s.sample_processes();
+            }
         }
         self.poll_jobs();
 
         self.h_cpu.push(self.s.cpu_total);
+        self.h_disk.push(self.s.disk_bps as f32);
+        self.gpu_total = self.s.procs.iter().filter_map(|p| p.gpu).sum::<f32>();
+        self.gpu_mem_total = self.s.procs.iter().filter_map(|p| p.gpu_mem).sum::<u64>();
+        self.h_gpu.push(self.gpu_total.min(100.0));
         if self.s.mem_total > 0 {
             self.h_mem
                 .push(self.s.mem_used as f32 / self.s.mem_total as f32 * 100.0);
@@ -231,6 +331,22 @@ impl App {
         {
             self.startup_tasks = j.join().unwrap_or_default();
         }
+        if self.hw_job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(j) = self.hw_job.take()
+        {
+            self.hw = j.join().unwrap_or_default();
+        }
+        if self.svc_job.as_ref().is_some_and(|(_, j)| j.is_finished())
+            && let Some((name, j)) = self.svc_job.take()
+        {
+            self.msg = match j.join() {
+                Ok(Ok(text)) => text,
+                Ok(Err(e)) => format!("{name}: {e}"),
+                Err(_) => format!("{name}: the action failed."),
+            };
+            // Show the new state straight away.
+            self.last_services = None;
+        }
         let mut i = 0;
         while i < self.jobs.len() {
             if self.jobs[i].2.is_finished() {
@@ -241,6 +357,21 @@ impl App {
                 i += 1;
             }
         }
+    }
+
+    /// Runs a service action on a background thread (stopping can take seconds).
+    pub fn service_op(&mut self, name: String, op: Op) {
+        if self.svc_busy() {
+            self.msg = "Wait for the current service action to finish.".into();
+            return;
+        }
+        let job_name = name.clone();
+        let h = std::thread::spawn(move || services::control(&job_name, op));
+        self.svc_job = Some((name, h));
+    }
+
+    pub fn svc_busy(&self) -> bool {
+        self.svc_job.is_some()
     }
 
     /// Starts a signature or hash check for a process on a background thread.
@@ -267,13 +398,25 @@ impl App {
         self.jobs.iter().any(|(p, k, _)| *p == pid && *k == kind)
     }
 
-    /// Rebuilds the filtered, sorted (or tree-ordered) process view.
+    /// Rebuilds the filtered, sorted (or tree-ordered) process view and keeps a process selected.
     pub fn rebuild_view(&mut self) {
         self.view_dirty = false;
         let rows = &self.s.procs;
-        let f = self.filter.trim().to_lowercase();
+        let name_f = self.pfilt[0].trim().to_lowercase();
+        let pid_f = self.pfilt[1].trim().to_string();
+        let status_f = self.pfilt[2].trim().to_lowercase();
+        let filtering = !(name_f.is_empty() && pid_f.is_empty() && status_f.is_empty()) || self.mine_only;
+        let me = std::env::var("USERNAME").unwrap_or_default();
+        let mine = self.mine_only;
+
         let mut idx: Vec<usize> = (0..rows.len())
-            .filter(|&i| f.is_empty() || matches_filter(&rows[i], &f))
+            .filter(|&i| {
+                let r = &rows[i];
+                (name_f.is_empty() || r.name.to_lowercase().contains(&name_f))
+                    && (pid_f.is_empty() || r.pid.to_string().contains(&pid_f))
+                    && (status_f.is_empty() || r.status.to_lowercase().contains(&status_f))
+                    && (!mine || r.user.eq_ignore_ascii_case(&me))
+            })
             .collect();
 
         let (col, desc) = (self.sort, self.sort_desc);
@@ -283,38 +426,38 @@ impl App {
         });
 
         self.view.clear();
-        if !self.tree || !f.is_empty() {
+        if !self.tree || filtering {
             self.view.extend(idx.into_iter().map(|i| (i, 0)));
-            return;
+        } else {
+            // Tree mode: children keep the sort order under their parent.
+            let known: HashSet<u32> = rows.iter().map(|r| r.pid).collect();
+            let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut roots = Vec::new();
+            for &i in &idx {
+                match rows[i].parent {
+                    Some(p) if p != rows[i].pid && known.contains(&p) => {
+                        children.entry(p).or_default().push(i)
+                    }
+                    _ => roots.push(i),
+                }
+            }
+            let mut stack: Vec<(usize, u16)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
+            while let Some((i, depth)) = stack.pop() {
+                self.view.push((i, depth));
+                if let Some(kids) = children.get(&rows[i].pid) {
+                    stack.extend(kids.iter().rev().map(|&k| (k, depth + 1)));
+                }
+            }
         }
 
-        // Tree mode: children keep the sort order under their parent.
-        let known: HashSet<u32> = rows.iter().map(|r| r.pid).collect();
-        let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut roots = Vec::new();
-        for &i in &idx {
-            match rows[i].parent {
-                Some(p) if p != rows[i].pid && known.contains(&p) => {
-                    children.entry(p).or_default().push(i)
-                }
-                _ => roots.push(i),
-            }
-        }
-        let mut stack: Vec<(usize, u16)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
-        while let Some((i, depth)) = stack.pop() {
-            self.view.push((i, depth));
-            if let Some(kids) = children.get(&rows[i].pid) {
-                stack.extend(kids.iter().rev().map(|&k| (k, depth + 1)));
-            }
+        // One process is always selected: keep the current one if it is still shown.
+        let still_shown = self
+            .selected
+            .is_some_and(|p| self.view.iter().any(|&(i, _)| rows[i].pid == p));
+        if !still_shown {
+            self.selected = self.view.first().map(|&(i, _)| rows[i].pid);
         }
     }
-}
-
-fn matches_filter(r: &ProcRow, f: &str) -> bool {
-    r.name.to_lowercase().contains(f)
-        || r.path.to_lowercase().contains(f)
-        || r.cmd.to_lowercase().contains(f)
-        || r.pid.to_string() == f
 }
 
 fn compare(a: &ProcRow, b: &ProcRow, col: Col) -> std::cmp::Ordering {
@@ -335,8 +478,9 @@ fn compare(a: &ProcRow, b: &ProcRow, col: Col) -> std::cmp::Ordering {
             .partial_cmp(&b.gpu.unwrap_or(-1.0))
             .unwrap_or(Equal),
         Col::GpuMem => a.gpu_mem.cmp(&b.gpu_mem),
-        Col::DiskRead => a.disk_read.partial_cmp(&b.disk_read).unwrap_or(Equal),
-        Col::DiskWrite => a.disk_write.partial_cmp(&b.disk_write).unwrap_or(Equal),
+        Col::Disk => (a.disk_read + a.disk_write)
+            .partial_cmp(&(b.disk_read + b.disk_write))
+            .unwrap_or(Equal),
         Col::Runtime => a.run_time.cmp(&b.run_time),
         Col::User => a.user.cmp(&b.user),
         Col::Path => a.path.cmp(&b.path),
@@ -379,15 +523,22 @@ impl App {
         }
     }
 
+    /// Moves to the next (or previous) tab, wrapping around.
+    pub fn step_tab(&mut self, back: bool) {
+        const ORDER: [Tab; 4] = [Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup];
+        let i = ORDER.iter().position(|t| *t == self.tab).unwrap_or(0);
+        let n = ORDER.len();
+        let next = if back { (i + n - 1) % n } else { (i + 1) % n };
+        self.set_tab(ORDER[next]);
+    }
+
     /// Forces the Startup tab to reload on the next tick.
     pub fn reload_startup(&mut self) {
         self.last_startup = None;
         self.last_tasks = None;
         self.primed = false;
     }
-}
 
-impl App {
     pub fn tasks_loading(&self) -> bool {
         self.tasks_job.is_some()
     }

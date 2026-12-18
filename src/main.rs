@@ -1,11 +1,17 @@
-//! Task Monitor: a lightweight, information-dense replacement for Windows Task Manager.
+//! hogtie: a lightweight, information-dense replacement for Windows Task Manager.
 //!
 //! Modes:
-//!   taskmonitor.exe            open the window
-//!   taskmonitor.exe --mcp      run as a headless MCP server on stdin/stdout (no window)
-//!   taskmonitor.exe --mcp --show   MCP server, and also open the window
+//!   hogtie.exe            open the window
+//!   hogtie.exe --mcp      run as a headless MCP server on stdin/stdout (no window)
+//!   hogtie.exe --mcp --show   MCP server, and also open the window
+
+// Release builds use the GUI subsystem, so launching the app never opens a console window.
+// MCP mode still works: stdin/stdout are the pipes the client gives the process.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod hardware;
+mod icon;
 mod history;
 mod lookup;
 mod mcp;
@@ -32,7 +38,9 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Task Monitor")
+            .with_title("hogtie")
+            .with_icon(std::sync::Arc::new(icon::window_icon()))
+            .with_decorations(false)
             .with_inner_size([1150.0, 720.0])
             .with_min_inner_size([760.0, 420.0]),
         renderer: eframe::Renderer::Glow,
@@ -40,7 +48,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "taskmonitor",
+        "hogtie",
         options,
         Box::new(|_cc| Ok(Box::new(app::App::new()))),
     )

@@ -1,5 +1,5 @@
 [package]
-name = "taskmonitor"
+name = "hogtie"
 version = "0.1.0"
 edition = "2024"
 description = "A lightweight Windows task manager replacement written in Rust with egui"
@@ -7,13 +7,18 @@ description = "A lightweight Windows task manager replacement written in Rust wi
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "wayland", "x11", "system_fonts"] }
 egui_extras = "0.38.0"
+kit-shell = { git = "https://github.com/LarryC42/kit", version = "0.1.0" }
+image = { version = "0.25", default-features = false, features = ["ico"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", features = ["gpu"] }
 winreg = "0.56.0"
 
+[build-dependencies]
+winres = "0.1"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Services"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Services"] }
 
 [profile.release]
 opt-level = 3

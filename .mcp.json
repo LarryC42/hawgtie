@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "taskmonitor": {
-      "command": "C:/prj/taskmanager/target/release/taskmonitor.exe",
+    "hogtie": {
+      "command": "C:/prj/taskmanager/target/release/hogtie.exe",
       "args": ["--mcp"]
     }
   }

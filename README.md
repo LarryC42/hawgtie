@@ -1,4 +1,4 @@
-# Task Monitor
+# hogtie
 
 A lightweight Windows task manager replacement written in Rust with egui (eframe, glow renderer).
 
@@ -6,7 +6,7 @@ A lightweight Windows task manager replacement written in Rust with egui (eframe
 
 ```powershell
 cargo build --release
-.\target\release\taskmonitor.exe
+.\target\release\hogtie.exe
 ```
 
 ## What it shows
@@ -49,8 +49,8 @@ cargo build --release
 The same binary runs as a headless MCP server over stdin/stdout:
 
 ```powershell
-.\target\release\taskmonitor.exe --mcp          # server only, no window
-.\target\release\taskmonitor.exe --mcp --show   # server and the window
+.\target\release\hogtie.exe --mcp          # server only, no window
+.\target\release\hogtie.exe --mcp --show   # server and the window
 ```
 
 The project's `.mcp.json` registers it for Claude Code. Tools:
