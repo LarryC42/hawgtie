@@ -97,6 +97,8 @@ cargo build --release
 
 `build.cmd` does the same and copies `hawgtie.exe` to the project root.
 
+hawgtie keeps one window open. Starting it again brings the window you already have to the front.
+
 ### Start-up options
 
 | Option | Does |

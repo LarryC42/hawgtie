@@ -18,6 +18,7 @@ mod lookup;
 mod mcp;
 mod sampler;
 mod services;
+mod single;
 mod startup;
 mod theme;
 mod ui;
@@ -50,6 +51,12 @@ fn main() -> eframe::Result {
     let theme_arg = value("--theme");
     let tab_arg = value("--tab");
     let background = args.iter().any(|a| a == "--background");
+
+    // One window at a time: a second launch brings the first forward and exits. An MCP
+    // server's window and a --background window are extra on purpose, so they are exempt.
+    if !mcp && !background && !single::claim() {
+        return Ok(());
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

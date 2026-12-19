@@ -13,6 +13,12 @@ The title bar holds the controls that apply to the whole app.
 
 Drag an empty part of the title bar to move the window. Double-click it to maximize or restore. Drag any edge or corner to resize.
 
+## One window at a time
+
+hawgtie keeps a single window open. If you start it again, the window you already have is restored if it was minimized and brought to the front, and no second window opens. When Windows does not allow a program to take the front, the taskbar button flashes instead.
+
+The window that `--mcp --show` opens for an assistant is separate and does not count.
+
 ## Status bar
 
 The bar at the bottom is always visible, whichever tab you are on.
