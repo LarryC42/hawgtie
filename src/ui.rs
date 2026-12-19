@@ -55,6 +55,7 @@ pub enum StartPick {
     Stop,
     Open,
     Refresh,
+    Delete,
 }
 
 /// What the process radial menu does with its process.
@@ -265,6 +266,7 @@ enum Icon {
     Freeze,
     Startup,
     Power,
+    Trash,
     TabProcesses,
     TabPerformance,
     TabServices,
@@ -307,6 +309,7 @@ fn icon_art(icon: Icon) -> (&'static str, Color32) {
         Icon::Freeze => (ph::SNOWFLAKE, ICE),
         Icon::Startup => (ph::ROCKET_LAUNCH, GREEN),
         Icon::Power => (ph::POWER, AMBER),
+        Icon::Trash => (ph::TRASH, RED),
         Icon::TabProcesses => (ph::CPU, BLUE),
         Icon::TabPerformance => (ph::PULSE, VIOLET),
         Icon::TabServices => (ph::GEAR_SIX, AMBER),
@@ -824,7 +827,7 @@ fn processes(app: &mut App, ui: &mut Ui) -> Vec<Action> {
         .startup_items
         .iter()
         .chain(app.startup_tasks.iter())
-        .filter_map(|s| pid_for_command(&app.s.procs, &s.command))
+        .filter_map(|s| pid_for_command(&app.s.procs, s.program()))
         .collect();
     // The wheel moves the selection, exactly as the arrow keys do.
     let gap = ui.spacing().item_spacing.y;
@@ -1745,7 +1748,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
     });
     let running = sel_item
         .as_ref()
-        .and_then(|s| pid_for_command(&app.s.procs, &s.command));
+        .and_then(|s| pid_for_command(&app.s.procs, s.program()));
     let switchable = sel_item
         .as_ref()
         .is_some_and(|s| SWITCHABLE.contains(&s.source));
@@ -1830,7 +1833,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
         .startup_items
         .iter()
         .chain(app.startup_tasks.iter())
-        .map(|s| (s, running_state(&s.command, &paths)))
+        .map(|s| (s, running_state(s.program(), &paths)))
         .collect();
     let row_text = |s: &StartupItem, st: &str, i: usize| -> String {
         match i {
@@ -1839,7 +1842,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
             2 => if s.enabled { "Yes" } else { "No" }.to_string(),
             3 => s.source.to_string(),
             4 => s.scope.to_string(),
-            _ => s.command.clone(),
+            _ => s.program().to_string(),
         }
     };
     let rows: Vec<(&StartupItem, &'static str)> = items
@@ -1900,7 +1903,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
     let sel_idx = rows.iter().position(|(s, _)| Some(keyof(s)) == sel);
     let row_pids: Vec<Option<u32>> = rows
         .iter()
-        .map(|(s, _)| pid_for_command(&app.s.procs, &s.command))
+        .map(|(s, _)| pid_for_command(&app.s.procs, s.program()))
         .collect();
     let mut pick: Option<String> = None;
     let mut dbl: Option<usize> = None;
@@ -1992,6 +1995,7 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
         match rows.get(i) {
             None => app.startup_menu = None,
             Some((item, _)) => {
+                let (victim_cmd, victim_name) = (item.command.clone(), item.name.clone());
                 use kit_shell::radial::Item;
                 let live = row_pids[i].is_some();
                 let can_switch = SWITCHABLE.contains(&item.source);
@@ -2014,11 +2018,21 @@ fn startup_tab(app: &mut App, ui: &mut Ui) {
                     Item::new(Icon::Link, "Show its process   (Enter)", StartPick::Open)
                         .disabled(no(live, "Not running")),
                     Item::new(Icon::Restart, "Refresh the list   (F5)", StartPick::Refresh),
+                    Item::new(Icon::Trash, "Delete from startup", StartPick::Delete)
+                        .disabled(no(item.source == "Startup folder", "Only Startup folder shortcuts can be deleted here")),
                 ];
                 let ctx = ui.ctx().clone();
                 match kit_shell::radial::show(&ctx, at, None, items, Vec::new(), Vec::new(), |p, icon, rect, color| {
                     draw_icon(p, rect.center(), *icon, color)
                 }) {
+                    Some(kit_shell::radial::Outcome::Picked(StartPick::Delete)) => {
+                        app.startup_menu = None;
+                        app.msg = match std::fs::remove_file(&victim_cmd) {
+                            Ok(()) => format!("Removed {victim_name} from startup."),
+                            Err(e) => format!("Could not remove {victim_name}: {e}"),
+                        };
+                        app.reload_startup();
+                    }
                     Some(kit_shell::radial::Outcome::Picked(StartPick::Open)) => {
                         app.startup_menu = None;
                         dbl = Some(i);
@@ -3596,7 +3610,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     let starts: Vec<&StartupItem> = app.startup_items.iter().chain(app.startup_tasks.iter()).collect();
     let st_on = starts.iter().filter(|x| x.enabled).count();
-    let st_run = starts.iter().filter(|x| pid_for_command(&s.procs, &x.command).is_some()).count();
+    let st_run = starts.iter().filter(|x| pid_for_command(&s.procs, x.program()).is_some()).count();
     if ov_card(ui, slot(true, 3), "start", "Startup", &format!("{st_on} enabled"), RX_C, |p, r| {
         let frac = st_on as f32 / starts.len().max(1) as f32;
         ov_bar(p, r, frac, GPU_C, track, &format!("{st_on} of {} start at sign-in", starts.len()), ink);

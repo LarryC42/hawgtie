@@ -16,6 +16,8 @@ The Startup tab gathers everything set to start by itself when Windows starts or
 
 **Scope** tells you whether an entry applies to your account only (**User**) or to everyone who uses the PC (**All users**).
 
+To add a program, drag its file (`.exe`, `.bat`, `.cmd`, `.lnk` or `.url`) from File Explorer onto the Startup tab. A shortcut is added to your Startup folder, so it starts at your next sign-in. Shortcuts and links are copied as they are; programs and scripts get a new shortcut that runs them from their own folder.
+
 Scheduled tasks take a few seconds to read. A spinner shows while they load, and they refresh every minute.
 
 ## Columns

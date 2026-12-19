@@ -611,7 +611,54 @@ impl eframe::App for App {
         if self.view_dirty {
             self.rebuild_view();
         }
+        if self.tab == Tab::Startup {
+            self.startup_drops(ui);
+        }
         crate::ui::draw(self, ui);
+    }
+}
+
+impl App {
+    /// On the Startup tab, files dropped from Explorer start at sign-in. Shows a hint while
+    /// files are held over the window.
+    fn startup_drops(&mut self, ui: &mut egui::Ui) {
+        let (hovering, dropped) = ui.ctx().input(|i| {
+            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone())
+        });
+        if hovering {
+            let rect = ui.max_rect();
+            let p = ui.painter();
+            p.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to start at sign-in",
+                egui::FontId::proportional(22.0),
+                egui::Color32::WHITE,
+            );
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        let mut failed = Vec::new();
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            match startup::add_to_startup(&path) {
+                Ok(name) => added.push(name),
+                Err(e) => failed.push(e),
+            }
+        }
+        self.reload_startup();
+        self.msg = match (added.len(), failed.first()) {
+            (0, Some(e)) => e.clone(),
+            (1, None) => format!("Added {} to startup.", added[0]),
+            (n, None) => format!("Added {n} items to startup."),
+            (n, Some(e)) => format!("Added {n} to startup. {e}"),
+        };
     }
 }
 

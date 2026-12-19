@@ -17,6 +17,15 @@ pub struct StartupItem {
     /// "User" for this account, "All users" for machine-wide entries.
     pub scope: &'static str,
     pub enabled: bool,
+    /// For a shortcut, the program it starts; empty otherwise.
+    pub target: String,
+}
+
+impl StartupItem {
+    /// The program to look for when judging whether the entry is running.
+    pub fn program(&self) -> &str {
+        if self.target.is_empty() { &self.command } else { &self.target }
+    }
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -79,6 +88,7 @@ fn registry_items() -> Vec<StartupItem> {
                 source,
                 scope,
                 enabled,
+                target: String::new(),
             });
         }
     }
@@ -120,6 +130,7 @@ fn folder_items() -> Vec<StartupItem> {
                 source: "Startup folder",
                 scope,
                 enabled,
+                target: if file.to_lowercase().ends_with(".lnk") { lnk_target(&e.path()).unwrap_or_default() } else { String::new() },
             });
         }
     }
@@ -220,6 +231,7 @@ pub fn task_items() -> Vec<StartupItem> {
             source: "Scheduled task",
             scope: "User/System",
             enabled: !get(ci_state).eq_ignore_ascii_case("disabled"),
+            target: String::new(),
         });
     }
     out
@@ -260,4 +272,132 @@ fn parse_csv(s: &str) -> Vec<Vec<String>> {
         rows.push(row);
     }
     rows
+}
+
+/// The Startup folder of this account, where Windows starts its contents at sign-in.
+pub fn user_startup_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
+}
+
+/// Adds a dropped file to this account's Startup folder. Shortcuts and links are copied as they
+/// are; programs and scripts get a new shortcut that runs them from their own folder. Returns the
+/// name of the new entry.
+#[cfg(windows)]
+pub fn add_to_startup(src: &std::path::Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let dir = user_startup_dir().ok_or("The Startup folder could not be found.")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not open the Startup folder: {e}"))?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .ok_or("This item has no name.")?;
+    let ext = src
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    // Never overwrite an entry that is already there: "Name (2).lnk", "Name (3).lnk", ...
+    let free = |ext: &str| {
+        (1..)
+            .map(|n| {
+                if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") }
+            })
+            .map(|f| dir.join(f))
+            .find(|p| !p.exists())
+            .expect("an unused name exists")
+    };
+
+    match ext.as_str() {
+        "lnk" | "url" => {
+            let target = free(&ext);
+            std::fs::copy(src, &target).map_err(|e| format!("Could not copy {stem}: {e}"))?;
+            Ok(target.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+        }
+        "exe" | "bat" | "cmd" => {
+            let target = free("lnk");
+            // Paths go through environment variables so no quoting is needed.
+            let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:HW_LNK);\
+                $s.TargetPath=$env:HW_SRC;$s.WorkingDirectory=Split-Path -Parent $env:HW_SRC;\
+                $s.Save()";
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("HW_LNK", &target)
+                .env("HW_SRC", src)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Could not run PowerShell: {e}"))?;
+            if !out.status.success() || !target.exists() {
+                return Err(format!(
+                    "Could not create a shortcut for {stem}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(target.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+        }
+        _ => Err(format!(
+            "{stem} is not a program, script or shortcut, so it cannot start at sign-in."
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn add_to_startup(_src: &std::path::Path) -> Result<String, String> {
+    Err("Startup items are only supported on Windows.".into())
+}
+
+/// The program a Windows shortcut (.lnk) starts, read from its LinkInfo block: the local base
+/// path followed by the common path suffix. None when the file is not a shortcut or points at
+/// something with no local path (e.g. a network share).
+pub fn lnk_target(path: &std::path::Path) -> Option<String> {
+    let b = std::fs::read(path).ok()?;
+    // Header: size 0x4C, CLSID 00021401-0000-0000-C000-000000000046.
+    if b.len() < 0x4C || u32::from_le_bytes(b[0..4].try_into().ok()?) != 0x4C {
+        return None;
+    }
+    let flags = u32::from_le_bytes(b[0x14..0x18].try_into().ok()?);
+    let u32_at = |o: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize)
+    };
+    let mut pos = 0x4C;
+    if flags & 0x1 != 0 {
+        // HasLinkTargetIDList: skip the item ID list.
+        pos += 2 + u16::from_le_bytes(b.get(pos..pos + 2)?.try_into().ok()?) as usize;
+    }
+    if flags & 0x2 == 0 {
+        return None;
+    }
+    let li = pos;
+    let li_size = u32_at(li)?;
+    let header = u32_at(li + 4)?;
+    if u32_at(li + 8)? & 0x1 == 0 {
+        return None; // no local base path
+    }
+    let end = li.checked_add(li_size)?;
+    // Text at li+off, up to its terminator (UTF-16 or ANSI).
+    let read = |off: usize, wide: bool| -> Option<String> {
+        let start = li.checked_add(off)?;
+        let bytes = b.get(start..end)?;
+        Some(if wide {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            let s: Vec<u8> = bytes.iter().copied().take_while(|&c| c != 0).collect();
+            String::from_utf8_lossy(&s).into_owned()
+        })
+    };
+    // Header 0x24 or more carries Unicode offsets; prefer them when present.
+    let (base, suffix) = if header >= 0x24 && u32_at(li + 28)? != 0 {
+        let suffix_off = if u32_at(li + 32)? != 0 { u32_at(li + 32)? } else { u32_at(li + 24)? };
+        (read(u32_at(li + 28)?, true)?, read(suffix_off, true).unwrap_or_default())
+    } else {
+        (read(u32_at(li + 16)?, false)?, read(u32_at(li + 24)?, false).unwrap_or_default())
+    };
+    Some(format!("{base}{suffix}"))
 }
