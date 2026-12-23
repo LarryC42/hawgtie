@@ -503,7 +503,6 @@ fn apply(app: &mut App, action: Action, ctx: &egui::Context) {
         }
         Action::EndTask(pid, tree) => {
             app.msg = app.s.kill(pid, tree);
-            app.view_dirty = true;
         }
         Action::OpenLocation(pid) => {
             let path = app
@@ -3403,6 +3402,139 @@ struct Orb {
     count: usize,
 }
 
+/// A program's body on the map. Samples arrive about once a second; everything drawn
+/// eases towards the newest one, so nothing jumps when it lands.
+struct OrbView {
+    orb: Orb,
+    /// Its orbit: a program keeps the one it was first given.
+    slot: usize,
+    /// How far it has faded in. A program that has left fades out before it is dropped.
+    fade: f32,
+    gone: bool,
+    /// Radius, colour and CPU use as drawn now.
+    r: f32,
+    col: [f32; 3],
+    cpu: f32,
+    /// How far its electrons and sparks have run. They are advanced a little each frame,
+    /// so a change of speed never moves them.
+    spin: f64,
+    spark: f32,
+}
+
+/// The figures on the Services and Startup cards, counted once per sampling pass.
+#[derive(Default)]
+struct OvCounts {
+    svc_run: usize,
+    svc_all: usize,
+    auto_stopped: usize,
+    st_on: usize,
+    st_all: usize,
+    st_run: usize,
+    st_on_run: usize,
+}
+
+/// Everything the Overview keeps between frames.
+#[derive(Default)]
+pub struct OvState {
+    views: Vec<OrbView>,
+    /// The process list and filter `views` was built from.
+    built: Option<u64>,
+    needle: String,
+    programs: usize,
+    matching: usize,
+    top_mem: f32,
+    /// The sampling pass `counts` was made from.
+    counted: Option<u64>,
+    counts: OvCounts,
+    // Values as drawn now, each easing towards the latest sample.
+    cpu: f32,
+    core_col: [f32; 3],
+    core_spin: f64,
+    beat: f32,
+    mem: f32,
+    cores: Vec<f32>,
+    svc: [f32; 2],
+    start: [f32; 2],
+    net_max: f32,
+    disk_max: f32,
+}
+
+impl OvState {
+    /// Groups the processes into programs and matches them to the bodies already on the
+    /// map: the largest thirty-six that pass the filter stay or fade in, the rest fade out.
+    fn rebuild(&mut self, procs: &[ProcRow], needle: &str) {
+        let mut by_name: HashMap<&str, (Orb, u64)> = HashMap::new();
+        for pr in procs {
+            if pr.pid == 0 {
+                continue;
+            }
+            let e = by_name.entry(pr.name.as_str()).or_insert_with(|| {
+                (Orb { name: pr.name.clone(), pid: pr.pid, mem: 0, cpu: 0.0, count: 0 }, 0)
+            });
+            e.0.mem += pr.mem;
+            e.0.cpu += pr.cpu;
+            e.0.count += 1;
+            if pr.mem >= e.1 {
+                e.1 = pr.mem;
+                e.0.pid = pr.pid;
+            }
+        }
+        self.programs = by_name.len();
+        let mut orbs: Vec<Orb> = by_name
+            .into_values()
+            .map(|x| x.0)
+            .filter(|o| needle.is_empty() || o.name.to_lowercase().contains(needle))
+            .collect();
+        self.matching = orbs.len();
+        // Ordered by memory. A busy program outside the largest thirty-six takes the place of
+        // the smallest.
+        orbs.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.name.cmp(&b.name)));
+        let busy: Vec<Orb> = if orbs.len() > 36 {
+            orbs.split_off(36).into_iter().filter(|o| o.cpu >= 5.0).take(4).collect()
+        } else {
+            Vec::new()
+        };
+        orbs.truncate(36 - busy.len());
+        orbs.extend(busy);
+        self.top_mem = orbs.iter().map(|o| o.mem).max().unwrap_or(1).max(1) as f32;
+
+        let mut old: HashMap<String, OrbView> =
+            self.views.drain(..).map(|v| (v.orb.name.clone(), v)).collect();
+        let mut taken: HashSet<usize> = old.values().map(|v| v.slot).collect();
+        for (index, orb) in orbs.into_iter().enumerate() {
+            match old.remove(&orb.name) {
+                Some(mut v) => {
+                    v.orb = orb;
+                    v.gone = false;
+                    self.views.push(v);
+                }
+                None => {
+                    let slot = (0..).find(|i| !taken.contains(i)).unwrap_or(index);
+                    taken.insert(slot);
+                    self.views.push(OrbView {
+                        slot,
+                        fade: 0.0,
+                        gone: false,
+                        r: 0.0,
+                        col: rgb(heat(orb.cpu)),
+                        cpu: orb.cpu,
+                        spin: 0.0,
+                        spark: 0.0,
+                        orb,
+                    });
+                }
+            }
+        }
+        // Programs that left stay, after the live ones, until they have faded out.
+        let mut left: Vec<OrbView> = old.into_values().collect();
+        left.sort_by_key(|v| v.slot);
+        for mut v in left {
+            v.gone = true;
+            self.views.push(v);
+        }
+    }
+}
+
 /// A program's colour by how hard it is working: calm blue through violet and amber to red.
 fn heat(cpu: f32) -> Color32 {
     if cpu >= 20.0 {
@@ -3420,6 +3552,21 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+fn rgb(c: Color32) -> [f32; 3] {
+    [c.r() as f32, c.g() as f32, c.b() as f32]
+}
+
+fn color3(c: [f32; 3]) -> Color32 {
+    Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)
+}
+
+/// Moves a colour part of the way (`g`) towards `to`.
+fn ease3(cur: &mut [f32; 3], to: Color32, g: f32) {
+    for (c, t) in cur.iter_mut().zip(rgb(to)) {
+        *c += (t - *c) * g;
+    }
 }
 
 /// A point on a tilted circular orbit: `incl` tips it out of the flat plane, `node` turns
@@ -3492,26 +3639,49 @@ fn ov_card(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-/// A labelled bar for the Services and Startup cards.
-fn ov_bar(p: &egui::Painter, r: egui::Rect, frac: f32, color: Color32, track: Color32, text: &str, ink: Color32) {
+/// The body of the Services and Startup cards: a line of text, a beam split into the
+/// given shares, and a second, quieter line.
+fn ov_beam(
+    p: &egui::Painter,
+    r: egui::Rect,
+    parts: &[(f32, Color32)],
+    track: Color32,
+    text: &str,
+    note: &str,
+    ink: Color32,
+    weak: Color32,
+) {
     p.text(r.left_top(), Align2::LEFT_TOP, text, FontId::proportional(12.0), ink);
-    let bar = egui::Rect::from_min_size(Pos2::new(r.left(), r.top() + 20.0), Vec2::new(r.width(), 6.0));
-    p.rect_filled(bar, 3.0, track);
-    let mut on = bar;
-    on.set_width(bar.width() * frac.clamp(0.0, 1.0));
-    p.rect_filled(on, 3.0, color);
+    let h = (r.height() - 42.0).clamp(14.0, 26.0);
+    let beam = egui::Rect::from_min_size(Pos2::new(r.left(), r.top() + 20.0), Vec2::new(r.width(), h));
+    beam3d(p, beam, parts, track);
+    p.text(Pos2::new(r.left(), beam.bottom() + 6.0), Align2::LEFT_TOP, note, FontId::proportional(12.0), weak);
 }
 
 /// The Overview tab: every program as a glowing body round the PC's core, sized by memory
 /// and coloured by CPU, with a card for each part of the PC down both sides.
 fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let mut ov = std::mem::take(&mut app.ov);
+    overview_draw(app, &mut ov, ui, actions);
+    app.ov = ov;
+}
+
+fn overview_draw(app: &mut App, ov: &mut OvState, ui: &mut Ui, actions: &mut Vec<Action>) {
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
     let v = ui.visuals().clone();
     let dark = v.dark_mode;
-    let t = ui.input(|i| i.time) as f32;
     // The map moves, so it redraws about thirty times a second while it is on screen.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let tau = std::f32::consts::TAU;
+    // How far a value moves towards its target this frame: sizes glide, the rest eases a
+    // little faster.
+    let glide = 1.0 - (-3.0 * dt).exp();
+    let ease = 1.0 - (-5.0 * dt).exp();
+    // How far through the sampling interval this frame is: the history ribbons slide by it.
+    let interval = INTERVALS[app.interval_idx].1 as f32 / 1000.0;
+    let phase = ((app.now - app.data_at) as f32 / interval).clamp(0.0, 1.0);
 
     // ---- backdrop
     let p = ui.painter_at(full);
@@ -3523,6 +3693,55 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         p.circle_filled(c, r, glow.gamma_multiply(0.10));
     }
 
+    let s = &app.s;
+
+    // ---- the figures behind the cards: counted when a sampling pass lands, then eased to
+    if ov.counted != Some(app.data_gen) {
+        ov.counted = Some(app.data_gen);
+        let starts = || app.startup_items.iter().chain(app.startup_tasks.iter());
+        let running = |x: &StartupItem| pid_for_command(&s.procs, x.program()).is_some();
+        ov.counts = OvCounts {
+            svc_run: app.services.iter().filter(|x| x.state == "Running").count(),
+            svc_all: app.services.len(),
+            auto_stopped: app
+                .services
+                .iter()
+                .filter(|x| x.state == "Stopped" && svc_text(x, 3).starts_with("Automatic"))
+                .count(),
+            st_on: starts().filter(|x| x.enabled).count(),
+            st_all: starts().count(),
+            st_run: starts().filter(|x| running(x)).count(),
+            st_on_run: starts().filter(|x| x.enabled && running(x)).count(),
+        };
+    }
+    let n = &ov.counts;
+    let share = |part: usize, whole: usize| part as f32 / whole.max(1) as f32;
+    let svc_to = [share(n.svc_run, n.svc_all), share(n.auto_stopped, n.svc_all)];
+    let start_to = [share(n.st_on_run, n.st_all), share(n.st_on - n.st_on_run, n.st_all)];
+    for k in 0..2 {
+        ov.svc[k] += (svc_to[k] - ov.svc[k]) * ease;
+        ov.start[k] += (start_to[k] - ov.start[k]) * ease;
+    }
+    ov.cpu += (s.cpu_total - ov.cpu) * ease;
+    ease3(&mut ov.core_col, heat(s.cpu_total), ease);
+    ov.core_spin += (dt * (2.2 + ov.cpu / 10.0)) as f64;
+    ov.beat = (ov.beat + dt * (1.5 + ov.cpu / 25.0)) % tau;
+    let mem_frac = s.mem_used as f32 / s.mem_total.max(1) as f32;
+    ov.mem += (mem_frac - ov.mem) * ease;
+    ov.cores.resize(s.cpu_cores.len(), 0.0);
+    for (shown, &load) in ov.cores.iter_mut().zip(&s.cpu_cores) {
+        *shown += (load - *shown) * ease;
+    }
+    // A graph's scale eases too, so a peak leaving the history does not snap it.
+    let scale = |shown: &mut f32, to: f32| {
+        *shown = if *shown <= 0.0 { to } else { *shown + (to - *shown) * ease };
+        *shown
+    };
+    let net = s.nets.first();
+    let net_hist = net.and_then(|n| app.h_net.get(&n.name));
+    let net_max = scale(&mut ov.net_max, net_hist.map_or(0.0, |h| h.rx.max().max(h.tx.max())).max(1024.0));
+    let disk_max = scale(&mut ov.disk_max, app.h_disk.max().max(1024.0 * 1024.0));
+
     // ---- cards down both sides
     let gap = 10.0;
     let cw = if full.width() < 980.0 { 208.0 } else { 252.0 };
@@ -3531,46 +3750,43 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         let x = if right { full.right() - gap - cw } else { full.left() + gap };
         egui::Rect::from_min_size(Pos2::new(x, full.top() + gap + k as f32 * (ch + gap)), Vec2::new(cw, ch))
     };
-    let s = &app.s;
     let track = v.widgets.inactive.bg_fill;
     let ink = v.text_color();
+    let weak = v.weak_text_color();
     let grid3 = v.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.7);
     let mut go: Option<(Tab, usize)> = None;
     let mut cores_view = false;
 
     if ov_card(ui, slot(false, 0), "cpu", "CPU", &format!("{:.0}%", s.cpu_total), CPU_C, |p, r| {
-        plot3d(&p.with_clip_rect(r), r, &[(&app.h_cpu, CPU_C)], 100.0, grid3)
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_cpu, CPU_C)], 100.0, grid3, phase)
     }) {
         go = Some((Tab::Performance, 0));
     }
     let n_cores = s.cpu_cores.len().max(1);
     if ov_card(ui, slot(false, 1), "cores", "Cores", &format!("{n_cores}"), CPU_C, |p, r| {
-        cores3d(p, r, &s.cpu_cores, track);
+        cores3d(p, r, &ov.cores, track);
     }) {
         go = Some((Tab::Performance, 0));
         cores_view = true;
     }
     if ov_card(ui, slot(false, 2), "gpu", "GPU", &format!("{:.0}%", app.gpu_total.min(100.0)), GPU_C, |p, r| {
-        plot3d(&p.with_clip_rect(r), r, &[(&app.h_gpu, GPU_C)], 100.0, grid3)
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_gpu, GPU_C)], 100.0, grid3, phase)
     }) {
         go = Some((Tab::Performance, 2));
     }
-    let net = s.nets.first();
     let net_head = net.map_or("no adapter".to_string(), |n| format!("▼ {}  ▲ {}", fmt_rate(n.rx), fmt_rate(n.tx)));
     if ov_card(ui, slot(false, 3), "net", "Network", &net_head, RX_C, |p, r| {
-        if let Some(h) = net.and_then(|n| app.h_net.get(&n.name)) {
-            let max = h.rx.max().max(h.tx.max()).max(1024.0);
-            plot3d(&p.with_clip_rect(r), r, &[(&h.rx, RX_C), (&h.tx, TX_C)], max, grid3);
+        if let Some(h) = net_hist {
+            plot3d(&p.with_clip_rect(r), r, &[(&h.rx, RX_C), (&h.tx, TX_C)], net_max, grid3, phase);
         }
     }) {
         go = Some((Tab::Performance, 4));
     }
 
-    let mem_frac = s.mem_used as f32 / s.mem_total.max(1) as f32;
     if ov_card(ui, slot(true, 0), "mem", "Memory", &format!("{:.0}%", mem_frac * 100.0), MEM_C, |p, r| {
         let rad = (r.height() / 2.0 - 2.0).min(44.0);
         let at = Pos2::new(r.left() + rad + 6.0, r.center().y - rad * 0.10);
-        donut3d(p, at, rad, mem_frac, MEM_C, track, 9.0);
+        donut3d(p, at, rad, ov.mem, MEM_C, track, 9.0);
         let x = at.x + rad + 16.0;
         p.text(Pos2::new(x, r.center().y - 9.0), Align2::LEFT_CENTER, fmt_bytes(s.mem_used), FontId::proportional(17.0), v.strong_text_color());
         p.text(
@@ -3578,48 +3794,42 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             Align2::LEFT_CENTER,
             format!("of {}", fmt_bytes(s.mem_total)),
             FontId::proportional(12.0),
-            v.weak_text_color(),
+            weak,
         );
     }) {
         go = Some((Tab::Performance, 1));
     }
     if ov_card(ui, slot(true, 1), "disk", "Disk", &fmt_rate(s.disk_bps), DISK_C, |p, r| {
-        plot3d(&p.with_clip_rect(r), r, &[(&app.h_disk, DISK_C)], app.h_disk.max().max(1024.0 * 1024.0), grid3)
+        plot3d(&p.with_clip_rect(r), r, &[(&app.h_disk, DISK_C)], disk_max, grid3, phase)
     }) {
         go = Some((Tab::Performance, 3));
     }
-    let svc_run = app.services.iter().filter(|x| x.state == "Running").count();
-    let svc_all = app.services.len();
-    if ov_card(ui, slot(true, 2), "svc", "Services", &format!("{svc_run} running"), DISK_C, |p, r| {
-        let frac = svc_run as f32 / svc_all.max(1) as f32;
-        ov_bar(p, r, frac, RX_C, track, &format!("{svc_run} of {svc_all} running"), ink);
-        let auto_stopped = app
-            .services
-            .iter()
-            .filter(|x| x.state == "Stopped" && svc_text(x, 3).starts_with("Automatic"))
-            .count();
-        p.text(
-            Pos2::new(r.left(), r.top() + 36.0),
-            Align2::LEFT_TOP,
-            format!("{auto_stopped} automatic but stopped"),
-            FontId::proportional(12.0),
-            v.weak_text_color(),
+    // Services: the running share, then the automatic ones that are stopped.
+    if ov_card(ui, slot(true, 2), "svc", "Services", &format!("{} running", n.svc_run), DISK_C, |p, r| {
+        ov_beam(
+            p,
+            r,
+            &[(ov.svc[0], RX_C), (ov.svc[1], WARN_C)],
+            track,
+            &format!("{} of {} running", n.svc_run, n.svc_all),
+            &format!("{} automatic but stopped", n.auto_stopped),
+            ink,
+            weak,
         );
     }) {
         go = Some((Tab::Services, 0));
     }
-    let starts: Vec<&StartupItem> = app.startup_items.iter().chain(app.startup_tasks.iter()).collect();
-    let st_on = starts.iter().filter(|x| x.enabled).count();
-    let st_run = starts.iter().filter(|x| pid_for_command(&s.procs, x.program()).is_some()).count();
-    if ov_card(ui, slot(true, 3), "start", "Startup", &format!("{st_on} enabled"), RX_C, |p, r| {
-        let frac = st_on as f32 / starts.len().max(1) as f32;
-        ov_bar(p, r, frac, GPU_C, track, &format!("{st_on} of {} start at sign-in", starts.len()), ink);
-        p.text(
-            Pos2::new(r.left(), r.top() + 36.0),
-            Align2::LEFT_TOP,
-            format!("{st_run} running now"),
-            FontId::proportional(12.0),
-            v.weak_text_color(),
+    // Startup: the enabled entries that are running now, then the enabled ones that are not.
+    if ov_card(ui, slot(true, 3), "start", "Startup", &format!("{} enabled", n.st_on), RX_C, |p, r| {
+        ov_beam(
+            p,
+            r,
+            &[(ov.start[0], GPU_C), (ov.start[1], mix(track, GPU_C, 0.45))],
+            track,
+            &format!("{} of {} start at sign-in", n.st_on, n.st_all),
+            &format!("{} running now", n.st_run),
+            ink,
+            weak,
         );
     }) {
         go = Some((Tab::Startup, 0));
@@ -3635,45 +3845,14 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = ui.painter_at(scene);
     let c = scene.center() + Vec2::new(0.0, 16.0);
     let unit = (scene.width().min(scene.height()) / 520.0).clamp(0.55, 1.6);
-    let dt = ui.input(|i| i.stable_dt).min(0.1);
-    let tau = std::f32::consts::TAU;
 
-    // Programs: processes of one name together, the largest thirty-six shown.
-    let mut by_name: HashMap<&str, (Orb, u64)> = HashMap::new();
-    for pr in &s.procs {
-        if pr.pid == 0 {
-            continue;
-        }
-        let e = by_name.entry(pr.name.as_str()).or_insert_with(|| {
-            (Orb { name: pr.name.clone(), pid: pr.pid, mem: 0, cpu: 0.0, count: 0 }, 0)
-        });
-        e.0.mem += pr.mem;
-        e.0.cpu += pr.cpu;
-        e.0.count += 1;
-        if pr.mem >= e.1 {
-            e.1 = pr.mem;
-            e.0.pid = pr.pid;
-        }
-    }
-    let programs = by_name.len();
+    // Programs: grouped again only when a new process list arrives or the filter changes.
     let needle = app.ov_filter.trim().to_lowercase();
-    let mut orbs: Vec<Orb> = by_name
-        .into_values()
-        .map(|x| x.0)
-        .filter(|o| needle.is_empty() || o.name.to_lowercase().contains(&needle))
-        .collect();
-    let matching = orbs.len();
-    // Ordered by memory. A busy program outside the largest thirty-six takes the place of
-    // the smallest.
-    orbs.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.name.cmp(&b.name)));
-    let busy: Vec<Orb> = if orbs.len() > 36 {
-        orbs.split_off(36).into_iter().filter(|o| o.cpu >= 5.0).take(4).collect()
-    } else {
-        Vec::new()
-    };
-    orbs.truncate(36 - busy.len());
-    orbs.extend(busy);
-    let top_mem = orbs.iter().map(|o| o.mem).max().unwrap_or(1).max(1) as f32;
+    if ov.built != Some(app.proc_gen) || ov.needle != needle {
+        ov.rebuild(&s.procs, &needle);
+        ov.built = Some(app.proc_gen);
+        ov.needle.clone_from(&needle);
+    }
 
     // The camera: drag the map to turn it.
     if scene_resp.dragged() {
@@ -3706,52 +3885,65 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     app.ov_t += dt * app.ov_speed;
     let ot = app.ov_t;
     let line = if dark { Color32::from_rgb(0x4f, 0xc8, 0xff) } else { Color32::from_rgb(0x2f, 0x6f, 0xde) };
+    // The part of a tilted ring in front of the core, or the part behind it, as one stroke.
     let ring3 = |radius: f32, incl: f32, node: f32, col: Color32, front: bool, width: f32| {
+        let stroke = Stroke::new(width, col.gamma_multiply(if front { 1.0 } else { 0.4 }));
+        let mut run: Vec<Pos2> = Vec::new();
         let mut prev: Option<(Pos2, f32)> = None;
         for i in 0..=72 {
             let q = project(orbit_point(radius, incl, node, i as f32 / 72.0 * tau));
-            if let Some((pp, pz)) = prev
-                && ((pz + q.2) / 2.0 >= 0.0) == front
-            {
-                p.line_segment([pp, q.0], Stroke::new(width, col.gamma_multiply(if front { 1.0 } else { 0.4 })));
+            if let Some((pp, pz)) = prev {
+                if ((pz + q.2) / 2.0 >= 0.0) == front {
+                    if run.is_empty() {
+                        run.push(pp);
+                    }
+                    run.push(q.0);
+                } else if !run.is_empty() {
+                    p.add(Shape::line(std::mem::take(&mut run), stroke));
+                }
             }
             prev = Some((q.0, q.2));
         }
+        if run.len() > 1 {
+            p.add(Shape::line(run, stroke));
+        }
     };
 
-    // Where every body is now.
+    // Where every body is now. Each one eases towards its program's latest figures.
     struct Body {
         pos: Pos2,
         r: f32,
         z: f32,
         k: f32,
     }
-    let glide = 1.0 - (-3.0 * dt).exp();
-    app.orbs.retain(|name, _| orbs.iter().any(|o| &o.name == name));
-    let mut taken: HashSet<usize> = app.orbs.values().map(|v| v.3).collect();
-    let mut bodies: Vec<Body> = Vec::with_capacity(orbs.len());
-    for (index, o) in orbs.iter().enumerate() {
-        let slot = match app.orbs.get(&o.name) {
-            Some(v) => v.3,
-            None => {
-                let free = (0..).find(|i| !taken.contains(i)).unwrap_or(index);
-                taken.insert(free);
-                free
-            }
-        };
+    ov.views.retain(|b| !b.gone || b.fade > 0.02);
+    let top_mem = ov.top_mem.max(1.0);
+    let mut bodies: Vec<Body> = Vec::with_capacity(ov.views.len());
+    for b in ov.views.iter_mut() {
         // A program keeps the orbit it was first given: its radius, tilt and place on it.
-        let fs = slot as f32;
+        let fs = b.slot as f32;
         let rr = (0.36 + 0.64 * ((fs + 0.5) / 36.5).sqrt()).min(1.04);
         let incl = ((fs * 0.618_034).fract() - 0.5) * 0.95;
         let a = fs * 1.713 + ot * 0.10 / rr.powf(1.5);
-        let want = (6.0 + 17.0 * (o.mem as f32 / top_mem).sqrt()) * unit;
-        // (how far it has faded in, unused, radius, orbit slot)
-        let at = app.orbs.entry(o.name.clone()).or_insert((0.0, 0.0, want * 0.4, slot));
-        at.0 += (1.0 - at.0) * glide;
-        at.2 += (want - at.2) * glide;
+        let want = (6.0 + 17.0 * (b.orb.mem as f32 / top_mem).sqrt().min(1.0)) * unit;
+        if b.r <= 0.0 {
+            b.r = want * 0.4;
+        }
+        b.r += (want - b.r) * glide;
+        b.fade += (if b.gone { 0.0 } else { 1.0 } - b.fade) * glide;
+        b.cpu += (b.orb.cpu - b.cpu) * ease;
+        ease3(&mut b.col, heat(b.orb.cpu), ease);
+        b.spin += (dt * (1.5 + (b.cpu / 8.0).min(5.0))) as f64;
+        b.spark = (b.spark + dt * (0.18 + (b.cpu / 30.0).min(1.2))).fract();
         let (pos, k, z) = project(orbit_point(rr, incl, fs * 2.399_963, a));
-        bodies.push(Body { pos, r: at.2 * k * at.0.max(0.05), z, k });
+        let grown = if b.gone { b.fade } else { b.fade.max(0.05) };
+        bodies.push(Body { pos, r: b.r * k * grown, z, k });
     }
+    // Only programs still running can be pointed at, selected or named. They come first.
+    let ov = &*ov;
+    let views = &ov.views;
+    let live = views.iter().take_while(|b| !b.gone).count();
+    let is_sel = |i: usize| i < live && app.ov_sel.as_deref() == Some(views[i].orb.name.as_str());
 
     // The body under the pointer: the nearest one to you where they overlap.
     let pointer = ui
@@ -3759,7 +3951,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .filter(|q| scene.contains(*q) && !scene_resp.dragged());
     let mut hovered: Option<usize> = None;
     if let Some(q) = pointer {
-        for (i, b) in bodies.iter().enumerate() {
+        for (i, b) in bodies.iter().enumerate().take(live) {
             if q.distance(b.pos) <= b.r + 4.0 && hovered.is_none_or(|h| b.z > bodies[h].z) {
                 hovered = Some(i);
             }
@@ -3768,7 +3960,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     app.ov_hover = hovered.is_some();
 
     // Keys: arrows move to the next body that way, Enter shows it, Esc clears.
-    let cur = orbs.iter().position(|o| app.ov_sel.as_deref() == Some(o.name.as_str()));
+    let cur = (0..live).find(|&i| is_sel(i));
     let keys_ok = !MODAL.load(Ordering::Relaxed) && ui.memory(|m| m.focused().is_none_or(|f| f == filter_id));
     let mut pick: Option<usize> = None;
     let (mut enter, mut escape) = (false, false);
@@ -3792,13 +3984,13 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             escape = i.consume_key(none, Key::Escape);
             d
         });
-        if dir != Vec2::ZERO && !bodies.is_empty() {
+        if dir != Vec2::ZERO && live > 0 {
             pick = match cur {
                 None => Some(0),
                 Some(ci) => {
                     let from = bodies[ci].pos;
                     let mut best: Option<(usize, f32)> = None;
-                    for (j, b) in bodies.iter().enumerate() {
+                    for (j, b) in bodies.iter().enumerate().take(live) {
                         let d = b.pos - from;
                         let along = d.dot(dir);
                         if j == ci || along <= 1.0 {
@@ -3814,16 +4006,21 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             };
         }
     }
+    let mut new_sel: Option<Option<String>> = None;
     if scene_resp.clicked() {
         match hovered {
             Some(k) => pick = Some(k),
-            None => app.ov_sel = None,
+            None => new_sel = Some(None),
         }
     }
     if let Some(k) = pick {
-        app.ov_sel = Some(orbs[k].name.clone());
-        actions.push(Action::Select(orbs[k].pid));
+        new_sel = Some(Some(views[k].orb.name.clone()));
+        actions.push(Action::Select(views[k].orb.pid));
     }
+    if let Some(sel) = new_sel {
+        app.ov_sel = sel;
+    }
+    let is_sel = |i: usize| i < live && app.ov_sel.as_deref() == Some(views[i].orb.name.as_str());
 
     // ---- drawing, far to near
     // The floor: three faint rings in the plane of the system.
@@ -3832,19 +4029,18 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ring3(f, 0.0, 0.0, line.gamma_multiply(0.07), true, 1.0);
     }
     // Threads to the core, with a spark running in while the program works.
-    let core_col = heat(s.cpu_total);
-    let beat = 1.0 + 0.05 * (t * (1.5 + s.cpu_total / 25.0)).sin();
-    let core_r = 30.0 * unit * beat;
-    for (i, o) in orbs.iter().enumerate() {
-        let b = &bodies[i];
-        let col = heat(o.cpu);
-        p.line_segment([c, b.pos], Stroke::new(1.0, col.gamma_multiply(0.13)));
-        if o.cpu > 0.2 {
-            let speed = 0.18 + (o.cpu / 30.0).min(1.2);
+    let core_col = color3(ov.core_col);
+    let core_r = 30.0 * unit * (1.0 + 0.05 * ov.beat.sin());
+    for (o, b) in views.iter().zip(&bodies) {
+        let col = color3(o.col);
+        p.line_segment([c, b.pos], Stroke::new(1.0, col.gamma_multiply(0.13 * o.fade)));
+        // The sparks come and go by degrees as the program starts and stops working.
+        let lit = ((o.cpu - 0.1) / 0.4).clamp(0.0, 1.0) * o.fade;
+        if lit > 0.0 {
             for j in 0..2 {
-                let u = (t * speed + i as f32 * 0.37 + j as f32 * 0.5).fract();
+                let u = (o.spark + o.slot as f32 * 0.37 + j as f32 * 0.5).fract();
                 let fade = (1.0 - (u - 0.5).abs() * 1.6).max(0.0);
-                p.circle_filled(c + (b.pos - c) * (1.0 - u), 1.8 * unit, col.gamma_multiply(0.9 * fade));
+                p.circle_filled(c + (b.pos - c) * (1.0 - u), 1.8 * unit, col.gamma_multiply(0.9 * fade * lit));
             }
         }
     }
@@ -3866,24 +4062,24 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     // Electrons: one per process, up to six, each on its own tilted ring round the body.
     // They speed up as the program works.
+    let tau64 = std::f64::consts::TAU;
     let draw_body = |i: usize| {
-        let (o, b) = (&orbs[i], &bodies[i]);
-        let col = heat(o.cpu);
+        let (o, b) = (&views[i], &bodies[i]);
+        let col = color3(o.col);
         let depth = ((b.z + 1.0) / 2.0).clamp(0.0, 1.0);
         let lit = 0.55 + 0.45 * depth;
         let bright = if dark { mix(col, white, 0.5) } else { mix(col, Color32::BLACK, 0.30) };
-        let speed = 1.5 + (o.cpu / 8.0).min(5.0);
         let electrons = |front: bool| {
-            for j in 0..o.count.min(6) {
-                let fj = j as f32 + i as f32 * 0.7;
+            for j in 0..o.orb.count.min(6) {
+                let fj = j as f32 + o.slot as f32 * 0.7;
+                let turn = ((o.spin * (1.0 + j as f64 * 0.13)) % tau64) as f32 + fj * 1.9;
                 for tail in (0..5).rev() {
-                    let a = t * speed * (1.0 + j as f32 * 0.13) + fj * 1.9 - tail as f32 * 0.13;
-                    let e = orbit_point(1.0, 0.5 + fj * 0.9, fj * 2.1, a);
+                    let e = orbit_point(1.0, 0.5 + fj * 0.9, fj * 2.1, turn - tail as f32 * 0.13);
                     if (e[2] >= 0.0) != front {
                         continue;
                     }
                     let q = b.pos + Vec2::new(e[0], -e[1]) * (b.r + 7.0 * unit * b.k);
-                    let fade = 1.0 - tail as f32 * 0.22;
+                    let fade = (1.0 - tail as f32 * 0.22) * o.fade;
                     p.circle_filled(q, (2.2 - tail as f32 * 0.32) * unit * b.k, bright.gamma_multiply(fade * lit));
                 }
             }
@@ -3891,8 +4087,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         electrons(false);
         sphere(b.pos, b.r, col, depth, true);
         electrons(true);
-        let chosen = app.ov_sel.as_deref() == Some(o.name.as_str());
-        if chosen || hovered == Some(i) {
+        if is_sel(i) || hovered == Some(i) {
             p.circle_stroke(b.pos, b.r + 5.0 * unit, Stroke::new(2.0, v.selection.stroke.color));
         }
     };
@@ -3903,17 +4098,18 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     // The core: the PC itself, an atom whose electrons speed up with the load.
     let shells = [(0.17f32, 1.15f32, 0.0f32), (0.21, 1.15, 2.09), (0.25, 1.15, 4.19)];
-    let core_speed = 2.2 + s.cpu_total / 10.0;
+    let core_bright = if dark { mix(core_col, white, 0.6) } else { mix(core_col, Color32::BLACK, 0.25) };
     let core_electrons = |front: bool| {
         for (n, (radius, incl, node)) in shells.into_iter().enumerate() {
             ring3(radius, incl, node, mix(line, MEM_C, n as f32 / 2.0).gamma_multiply(0.55), front, 1.2);
+            let turn = ((ov.core_spin * (1.0 + n as f64 * 0.21)) % tau64) as f32;
             for e in 0..2 {
                 for tail in (0..6).rev() {
-                    let a = t * core_speed * (1.0 + n as f32 * 0.21) + e as f32 * 3.14 - tail as f32 * 0.11;
+                    let a = turn + e as f32 * 3.14 - tail as f32 * 0.11;
                     let (q, k, z) = project(orbit_point(radius, incl, node, a));
                     if (z >= 0.0) == front {
                         let fade = 1.0 - tail as f32 * 0.17;
-                        p.circle_filled(q, (2.6 - tail as f32 * 0.3) * unit * k, (if dark { mix(core_col, white, 0.6) } else { mix(core_col, Color32::BLACK, 0.25) }).gamma_multiply(fade));
+                        p.circle_filled(q, (2.6 - tail as f32 * 0.3) * unit * k, core_bright.gamma_multiply(fade));
                     }
                 }
             }
@@ -3921,20 +4117,19 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     core_electrons(false);
     sphere(c, core_r, core_col, 0.7, false);
-    ring(&p, c, core_r, s.cpu_total / 100.0, core_col, core_col.gamma_multiply(0.25), 3.0);
+    ring(&p, c, core_r, ov.cpu / 100.0, core_col, core_col.gamma_multiply(0.25), 3.0);
     p.text(c - Vec2::new(0.0, 3.0), Align2::CENTER_CENTER, format!("{:.0}%", s.cpu_total), FontId::proportional(17.0 * unit), v.strong_text_color());
-    p.text(c + Vec2::new(0.0, 12.0 * unit), Align2::CENTER_CENTER, "CPU", FontId::proportional(9.0 * unit), v.weak_text_color());
+    p.text(c + Vec2::new(0.0, 12.0 * unit), Align2::CENTER_CENTER, "CPU", FontId::proportional(9.0 * unit), weak);
     core_electrons(true);
     for &i in order.iter().filter(|i| bodies[**i].z >= 0.0) {
         draw_body(i);
     }
     // Names last, so no body covers one.
-    let name_all = !needle.is_empty() && orbs.len() <= 14;
-    for (i, o) in orbs.iter().enumerate() {
+    let name_all = !needle.is_empty() && live <= 14;
+    for (i, o) in views.iter().enumerate().take(live) {
         let b = &bodies[i];
-        let chosen = app.ov_sel.as_deref() == Some(o.name.as_str());
-        if name_all || i < 8 || o.cpu >= 5.0 || chosen || hovered == Some(i) {
-            let name = o.name.trim_end_matches(".exe");
+        if name_all || i < 8 || o.orb.cpu >= 5.0 || is_sel(i) || hovered == Some(i) {
+            let name = o.orb.name.trim_end_matches(".exe");
             let font = FontId::proportional(11.5);
             let size = p.layout_no_wrap(name.to_string(), font.clone(), ink).size();
             let at = Pos2::new(b.pos.x, b.pos.y + b.r + 11.0 * unit + size.y / 2.0);
@@ -3943,13 +4138,13 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             p.text(at, Align2::CENTER_CENTER, name, font, ink);
         }
     }
-    if orbs.is_empty() {
+    if live == 0 && ov.built.is_some_and(|g| g > 0) {
         p.text(
             Pos2::new(c.x, scene.bottom() - 60.0),
             Align2::CENTER_CENTER,
             "No program matches the filter",
             FontId::proportional(13.0),
-            v.weak_text_color(),
+            weak,
         );
     }
 
@@ -3959,18 +4154,18 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Align2::CENTER_TOP,
         "LIVE PROCESS MAP",
         FontId::proportional(12.0),
-        v.weak_text_color(),
+        weak,
     );
     p.text(
         Pos2::new(c.x, scene.top() + 28.0),
         Align2::CENTER_TOP,
         if needle.is_empty() {
-            format!("{programs} programs · {} processes · size is memory · colour is CPU", s.procs.len())
+            format!("{} programs · {} processes · size is memory · colour is CPU", ov.programs, s.procs.len())
         } else {
-            format!("{matching} of {programs} programs match")
+            format!("{} of {} programs match", ov.matching, ov.programs)
         },
         FontId::proportional(11.0),
-        v.weak_text_color(),
+        weak,
     );
     let describe = |o: &Orb| {
         format!(
@@ -3988,7 +4183,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     // A card beside the pointer for the body under it.
     if let (Some(k), Some(at)) = (hovered, pointer) {
-        let o = &orbs[k];
+        let o = &views[k].orb;
         let col = heat(o.cpu);
         let tip = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("ov_tip")));
         let rows = [
@@ -4022,7 +4217,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         tip.text(card.min + Vec2::new(34.0, 21.0), Align2::LEFT_CENTER, &o.name, name_f, v.strong_text_color());
         let mut y = card.top() + 44.0;
         for (label, val) in rows {
-            tip.text(Pos2::new(card.left() + 14.0, y), Align2::LEFT_CENTER, label, row_f.clone(), v.weak_text_color());
+            tip.text(Pos2::new(card.left() + 14.0, y), Align2::LEFT_CENTER, label, row_f.clone(), weak);
             tip.text(Pos2::new(card.left() + 14.0 + label_w, y), Align2::LEFT_CENTER, val, row_f.clone(), ink);
             y += 19.0;
         }
@@ -4030,21 +4225,22 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             [Pos2::new(card.left() + 14.0, y + 2.0), Pos2::new(card.right() - 14.0, y + 2.0)],
             Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color),
         );
-        tip.text(Pos2::new(card.left() + 14.0, y + 15.0), Align2::LEFT_CENTER, hint, small_f, v.weak_text_color());
+        tip.text(Pos2::new(card.left() + 14.0, y + 15.0), Align2::LEFT_CENTER, hint, small_f, weak);
     }
-    let shown = orbs.iter().position(|o| app.ov_sel.as_deref() == Some(o.name.as_str()));
+    let shown = (0..live).find(|&i| is_sel(i));
     if let Some(k) = shown {
-        let text = describe(&orbs[k]);
+        let o = &views[k].orb;
+        let text = describe(o);
         let font = FontId::proportional(13.0);
         let size = p.layout_no_wrap(text.clone(), font.clone(), ink).size();
         let at = Pos2::new(c.x, scene.bottom() - 66.0);
         let pill = egui::Rect::from_center_size(at, size + Vec2::new(24.0, 12.0));
         p.rect_filled(pill, 8.0, v.window_fill.gamma_multiply(0.92));
-        p.rect_stroke(pill, 8.0, Stroke::new(1.0, heat(orbs[k].cpu)), egui::StrokeKind::Inside);
+        p.rect_stroke(pill, 8.0, Stroke::new(1.0, heat(o.cpu)), egui::StrokeKind::Inside);
         p.text(at, Align2::CENTER_CENTER, text, font, v.strong_text_color());
     }
-    if let Some(o) = orbs.iter().find(|o| app.ov_sel.as_deref() == Some(o.name.as_str())) {
-        let (pid, w, h) = (o.pid, 150.0, 28.0);
+    if let Some(k) = shown {
+        let (pid, w, h) = (views[k].orb.pid, 150.0, 28.0);
         let y = scene.bottom() - 42.0;
         let show = egui::Rect::from_min_size(Pos2::new(c.x - w - 5.0, y), Vec2::new(w, h));
         let end = egui::Rect::from_min_size(Pos2::new(c.x + 5.0, y), Vec2::new(w, h));
@@ -4079,7 +4275,7 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             Align2::CENTER_CENTER,
             "Type to filter  ·  arrows move  ·  Enter shows details  ·  drag to turn",
             FontId::proportional(11.0),
-            v.weak_text_color(),
+            weak,
         );
     }
     if escape {
@@ -4090,10 +4286,9 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
     }
     if enter
-        && let Some(o) = cur.map(|k| &orbs[k]).or(orbs.first())
+        && let Some(o) = cur.or((live > 0).then_some(0)).map(|k| &views[k].orb)
     {
-        let pid = o.pid;
-        app.show_process(pid);
+        app.show_process(o.pid);
     }
 
     if let Some((tab, section)) = go {
@@ -4105,9 +4300,48 @@ fn overview(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// A bar with depth lying along the card, lit from above. `parts` are lengths of it, as
+/// shares of the whole and in order from the left; what they leave is bare track.
+fn beam3d(p: &egui::Painter, rect: egui::Rect, parts: &[(f32, Color32)], track: Color32) {
+    let depth = (rect.height() * 0.42).clamp(5.0, 11.0);
+    let lean = Vec2::new(depth, -depth * 0.55);
+    // The front face; the back is the same shape moved by `lean`.
+    let front = egui::Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() - lean.y),
+        Pos2::new(rect.right() - lean.x, rect.bottom()),
+    );
+    let length = |x0: f32, x1: f32, col: Color32| {
+        let (a, b) = (Pos2::new(x0, front.top()), Pos2::new(x1, front.top()));
+        let (d, e) = (Pos2::new(x0, front.bottom()), Pos2::new(x1, front.bottom()));
+        p.add(Shape::convex_polygon(vec![a, b, b + lean, a + lean], mix(col, Color32::WHITE, 0.22), Stroke::NONE));
+        // The front darkens towards the floor.
+        let mut face = egui::Mesh::default();
+        face.colored_vertex(a, col);
+        face.colored_vertex(b, col);
+        face.colored_vertex(d, mix(col, Color32::BLACK, 0.30));
+        face.colored_vertex(e, mix(col, Color32::BLACK, 0.30));
+        face.add_triangle(0, 1, 2);
+        face.add_triangle(1, 2, 3);
+        p.add(Shape::mesh(face));
+        p.add(Shape::convex_polygon(vec![b, b + lean, e + lean, e], mix(col, Color32::BLACK, 0.48), Stroke::NONE));
+    };
+    length(front.left(), front.right(), track);
+    let mut x = front.left();
+    for &(share, col) in parts {
+        let w = front.width() * share.clamp(0.0, 1.0);
+        let to = (x + w).min(front.right());
+        if to - x > 0.5 {
+            length(x, to, col);
+        }
+        x = to;
+    }
+}
+
 /// A history drawn as a ribbon with depth, standing in a box with a floor and a back wall.
-/// With two series the first stands behind the second.
-fn plot3d(p: &egui::Painter, rect: egui::Rect, series: &[(&History, Color32)], max: f32, grid: Color32) {
+/// With two series the first stands behind the second. `phase` is how far the current
+/// sampling interval has run (0 to 1): the ribbon slides left by it and its newest end grows
+/// towards the latest sample, so a new sample is taken in without a jump.
+fn plot3d(p: &egui::Painter, rect: egui::Rect, series: &[(&History, Color32)], max: f32, grid: Color32, phase: f32) {
     let depth = (rect.height() * 0.24).clamp(8.0, 20.0);
     let lean = Vec2::new(depth, -depth * 0.55);
     // The front face of the box; the back wall is the same shape moved by `lean`.
@@ -4139,16 +4373,20 @@ fn plot3d(p: &egui::Painter, rect: egui::Rect, series: &[(&History, Color32)], m
         // Each series has its own lane of the depth, the first one furthest back.
         let near = lean * ((lanes - 1.0 - lane as f32) / lanes);
         let far = lean * ((lanes - lane as f32) / lanes);
-        let pts: Vec<Pos2> = h
+        // The newest sample starts one step beyond the right edge and slides in.
+        let ahead = (1.0 - phase) * step;
+        let mut pts: Vec<Pos2> = h
             .iter()
             .enumerate()
             .map(|(i, v)| {
                 Pos2::new(
-                    front.right() - (n - 1 - i) as f32 * step,
+                    front.right() + ahead - (n - 1 - i) as f32 * step,
                     front.bottom() - (v.clamp(0.0, max) / max) * front.height(),
                 )
             })
             .collect();
+        // Cut the ribbon at the edge: its end is on the way from the sample before.
+        pts[n - 1] = pts[n - 2] + (pts[n - 1] - pts[n - 2]) * phase;
         let mut top = egui::Mesh::default();
         let mut face = egui::Mesh::default();
         for (i, q) in pts.iter().enumerate() {

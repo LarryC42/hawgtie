@@ -47,6 +47,7 @@ pub struct ProcRow {
     pub total_written: u64,
 }
 
+#[derive(Clone)]
 pub struct DiskInfo {
     pub name: String,
     pub mount: String,
@@ -56,6 +57,7 @@ pub struct DiskInfo {
     pub avail: u64,
 }
 
+#[derive(Clone)]
 pub struct NetInfo {
     pub name: String,
     /// Bytes per second.
@@ -64,6 +66,77 @@ pub struct NetInfo {
     pub total_rx: u64,
     pub total_tx: u64,
     pub errors: u64,
+}
+
+/// The latest readings, as the window holds them. The sampler works on a background
+/// thread and hands one of these over after each pass.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub self_pid: u32,
+    pub cores: usize,
+    pub disk_bps: f64,
+    pub cpu_total: f32,
+    pub cpu_cores: Vec<f32>,
+    pub cpu_brand: String,
+    pub cpu_mhz: u64,
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub mem_avail: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub perf: PerfInfo,
+    pub uptime: u64,
+    pub os: String,
+    pub host: String,
+    pub disks: Vec<DiskInfo>,
+    pub nets: Vec<NetInfo>,
+    /// Filled by the window from the process lists the sampler sends.
+    pub procs: Vec<ProcRow>,
+    pub self_cpu: f32,
+    pub self_mem: u64,
+}
+
+impl Snapshot {
+    /// Ends a process. With `tree`, its descendants are ended first (deepest first).
+    pub fn kill(&self, pid: u32, tree: bool) -> String {
+        let me = self.self_pid;
+        if pid == me {
+            return "Refused: that is this monitor.".into();
+        }
+        let mut order = vec![pid];
+        if tree {
+            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+            for r in &self.procs {
+                if let Some(par) = r.parent {
+                    children.entry(par).or_default().push(r.pid);
+                }
+            }
+            let mut i = 0;
+            while i < order.len() {
+                if let Some(kids) = children.get(&order[i]) {
+                    order.extend(kids.iter().copied());
+                }
+                i += 1;
+            }
+        }
+        let (mut ok, mut denied) = (0usize, 0usize);
+        for &p in order.iter().rev() {
+            if p == me {
+                continue;
+            }
+            match winsys::terminate(p) {
+                Some(true) => ok += 1,
+                Some(false) => denied += 1,
+                // Already gone.
+                None => {}
+            }
+        }
+        if denied > 0 {
+            format!("Ended {ok}; {denied} could not be ended (access denied or protected).")
+        } else {
+            format!("Ended {ok} process(es).")
+        }
+    }
 }
 
 pub struct Sampler {
@@ -241,7 +314,7 @@ impl Sampler {
         }
     }
 
-    /// Full process list. Expensive, so only called while the Processes tab is open.
+    /// Full process list. Expensive, so only sampled for the tabs that show it.
     pub fn sample_processes(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_proc).as_secs_f64().max(1e-3);
@@ -300,45 +373,30 @@ impl Sampler {
         }
     }
 
-    /// Ends a process. With `tree`, its descendants are ended first (deepest first).
-    pub fn kill(&mut self, pid: u32, tree: bool) -> String {
-        let me = self.self_pid.as_u32();
-        if pid == me {
-            return "Refused: that is this monitor.".into();
-        }
-        let mut order = vec![pid];
-        if tree {
-            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-            for r in &self.procs {
-                if let Some(par) = r.parent {
-                    children.entry(par).or_default().push(r.pid);
-                }
-            }
-            let mut i = 0;
-            while i < order.len() {
-                if let Some(kids) = children.get(&order[i]) {
-                    order.extend(kids.iter().copied());
-                }
-                i += 1;
-            }
-        }
-        let (mut ok, mut denied) = (0usize, 0usize);
-        for &p in order.iter().rev() {
-            if p == me {
-                continue;
-            }
-            if let Some(proc_) = self.sys.process(Pid::from_u32(p)) {
-                if proc_.kill() {
-                    ok += 1;
-                } else {
-                    denied += 1;
-                }
-            }
-        }
-        if denied > 0 {
-            format!("Ended {ok}; {denied} could not be ended (access denied or protected).")
-        } else {
-            format!("Ended {ok} process(es).")
+    /// The latest readings without the process list, which is handed over separately.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            self_pid: self.self_pid.as_u32(),
+            cores: self.cores,
+            disk_bps: self.disk_bps,
+            cpu_total: self.cpu_total,
+            cpu_cores: self.cpu_cores.clone(),
+            cpu_brand: self.cpu_brand.clone(),
+            cpu_mhz: self.cpu_mhz,
+            mem_total: self.mem_total,
+            mem_used: self.mem_used,
+            mem_avail: self.mem_avail,
+            swap_total: self.swap_total,
+            swap_used: self.swap_used,
+            perf: self.perf,
+            uptime: self.uptime,
+            os: self.os.clone(),
+            host: self.host.clone(),
+            disks: self.disks.clone(),
+            nets: self.nets.clone(),
+            procs: Vec::new(),
+            self_cpu: self.self_cpu,
+            self_mem: self.self_mem,
         }
     }
 }

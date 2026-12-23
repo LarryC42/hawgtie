@@ -9,8 +9,9 @@ use eframe::egui;
 
 use crate::history::History;
 use crate::lookup;
-use crate::sampler::{ProcRow, Sampler};
+use crate::sampler::{ProcRow, Snapshot};
 use crate::services::{self, Op, ServiceInfo};
+use crate::worker::{Cmd, Update, Want, Worker};
 use crate::startup::{self, StartupItem};
 
 /// Samples kept per graph (about two minutes at the default 1 s interval).
@@ -105,11 +106,20 @@ pub struct NetHist {
 }
 
 pub struct App {
-    pub s: Sampler,
+    /// The latest readings. The sampling itself runs on the worker's thread.
+    pub s: Snapshot,
+    worker: Worker,
+    /// What the worker was last asked for.
+    asked: Option<Want>,
+    minimized: bool,
+    /// Counts sampling passes, and the passes that brought a new process list: views built
+    /// from the data are rebuilt when these move, not on every frame.
+    pub data_gen: u64,
+    pub proc_gen: u64,
+    /// egui's clock when the latest pass arrived.
+    pub data_at: f64,
     pub tab: Tab,
     pub interval_idx: usize,
-    pub primed: bool,
-    last_tick: Instant,
 
     // Graph history.
     pub h_cpu: History,
@@ -141,9 +151,9 @@ pub struct App {
     pub table_vis: usize,
     /// Set when another tab picked a process: Processes then shows it mid-list.
     pub center_sel: bool,
-    /// Overview map: where each program's body is now (it glides) and its orbit
-    /// slot, and the chosen program.
-    pub orbs: HashMap<String, (f32, f32, f32, usize)>,
+    /// Overview: the map's bodies and every value that eases between samples, and the
+    /// chosen program.
+    pub ov: crate::ui::OvState,
     pub ov_sel: Option<String>,
     /// Overview: the filter text, the camera, the orbit clock and its pace, whether the
     /// pointer was on a body last frame, and the last frame the tab was drawn.
@@ -187,7 +197,6 @@ pub struct App {
 
     // Services.
     pub services: Vec<ServiceInfo>,
-    last_services: Option<Instant>,
     /// One filter per column in `SVC_COLS`.
     pub svc_filt: [String; 7],
     pub svc_focus: usize,
@@ -203,7 +212,6 @@ pub struct App {
     pub startup_items: Vec<StartupItem>,
     pub startup_tasks: Vec<StartupItem>,
     tasks_job: Option<JoinHandle<Vec<StartupItem>>>,
-    last_startup: Option<Instant>,
     last_tasks: Option<Instant>,
     pub startup_filt: [String; 6],
     pub startup_focus: usize,
@@ -248,13 +256,17 @@ fn due(last: Option<Instant>, every: Duration) -> bool {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         Self {
-            s: Sampler::new(),
+            s: Snapshot::default(),
+            worker: Worker::start(ctx.clone()),
+            asked: None,
+            minimized: false,
+            data_gen: 0,
+            proc_gen: 0,
+            data_at: 0.0,
             tab: Tab::Overview,
             interval_idx: 1,
-            primed: false,
-            last_tick: Instant::now(),
             h_cpu: History::new(HIST),
             h_mem: History::new(HIST),
             h_disk: History::new(HIST),
@@ -274,7 +286,7 @@ impl App {
             table_top: 0,
             table_vis: 0,
             center_sel: false,
-            orbs: HashMap::new(),
+            ov: Default::default(),
             ov_sel: None,
             ov_filter: String::new(),
             ov_yaw: 0.0,
@@ -302,7 +314,6 @@ impl App {
             view_dirty: true,
             selected: None,
             services: Vec::new(),
-            last_services: None,
             svc_filt: Default::default(),
             svc_focus: 0,
             svc_sort: 0,
@@ -313,7 +324,6 @@ impl App {
             startup_items: Vec::new(),
             startup_tasks: Vec::new(),
             tasks_job: None,
-            last_startup: None,
             last_tasks: None,
             startup_filt: Default::default(),
             startup_focus: 0,
@@ -345,66 +355,56 @@ impl App {
         Duration::from_millis(INTERVALS[self.interval_idx].1)
     }
 
-    /// One sampling pass. Machine stats always; the heavier data only for the tab on screen.
-    fn tick(&mut self) {
-        self.s.sample_base();
-        let now = Instant::now();
-        match self.tab {
-            // Frozen: the process list holds still. Everything else keeps updating.
-            Tab::Processes if self.frozen => {}
-            Tab::Processes => {
-                self.s.sample_processes();
-                self.view_dirty = true;
-            }
-            Tab::Services => {
-                if due(self.last_services, Duration::from_secs(5)) {
-                    self.services = services::list();
-                    self.last_services = Some(now);
-                }
-            }
-            Tab::Startup => {
-                // Which entries are running is read from the process list: make sure there is one.
-                if self.s.procs.is_empty() {
-                    self.s.sample_processes();
-                }
-                if due(self.last_startup, Duration::from_secs(10)) {
-                    self.startup_items = startup::quick_items();
-                    self.last_startup = Some(now);
-                }
-                // Scheduled tasks need schtasks.exe, so they load on a background thread.
-                if self.tasks_job.is_none() && due(self.last_tasks, Duration::from_secs(60)) {
-                    self.tasks_job = Some(std::thread::spawn(startup::task_items));
-                    self.last_tasks = Some(now);
-                }
-            }
-            Tab::Performance => {
-                self.s.sample_processes();
-            }
-            // The Overview shows a little of everything, each refreshed at its own pace.
-            Tab::Overview => {
-                if !self.frozen || self.s.procs.is_empty() {
-                    self.s.sample_processes();
-                }
-                if due(self.last_services, Duration::from_secs(5)) {
-                    self.services = services::list();
-                    self.last_services = Some(now);
-                }
-                if due(self.last_startup, Duration::from_secs(10)) {
-                    self.startup_items = startup::quick_items();
-                    self.last_startup = Some(now);
-                }
-                if self.tasks_job.is_none() && due(self.last_tasks, Duration::from_secs(60)) {
-                    self.tasks_job = Some(std::thread::spawn(startup::task_items));
-                    self.last_tasks = Some(now);
-                }
-            }
+    /// Tells the worker what to sample, when that has changed.
+    fn sync_worker(&mut self) {
+        let want = Want {
+            tab: self.tab,
+            frozen: self.frozen,
+            interval: self.interval(),
+            paused: self.minimized,
+        };
+        if self.asked != Some(want) {
+            self.asked = Some(want);
+            self.worker.send(Cmd::Want(want));
         }
-        self.poll_jobs();
+    }
+
+    /// Takes in one sampling pass from the worker.
+    fn apply_update(&mut self, up: Update, at: f64) {
+        self.data_gen += 1;
+        self.data_at = at;
+        let procs = match up.procs {
+            Some(p) => {
+                self.proc_gen += 1;
+                // The table's view indexes the old list: rebuild it before it is next shown.
+                self.view_dirty = true;
+                p
+            }
+            None => std::mem::take(&mut self.s.procs),
+        };
+        self.s = up.stats;
+        self.s.procs = procs;
+        if let Some(list) = up.services {
+            self.services = list;
+        }
+        if let Some(items) = up.startup {
+            self.startup_items = items;
+        }
+        // Scheduled tasks need schtasks.exe, so they load on their own thread.
+        if matches!(self.tab, Tab::Startup | Tab::Overview)
+            && self.tasks_job.is_none()
+            && due(self.last_tasks, Duration::from_secs(60))
+        {
+            self.tasks_job = Some(std::thread::spawn(startup::task_items));
+            self.last_tasks = Some(Instant::now());
+        }
 
         self.h_cpu.push(self.s.cpu_total);
         self.h_disk.push(self.s.disk_bps as f32);
-        self.gpu_total = self.s.procs.iter().filter_map(|p| p.gpu).sum::<f32>();
-        self.gpu_mem_total = self.s.procs.iter().filter_map(|p| p.gpu_mem).sum::<u64>();
+        if self.proc_gen > 0 {
+            self.gpu_total = self.s.procs.iter().filter_map(|p| p.gpu).sum::<f32>();
+            self.gpu_mem_total = self.s.procs.iter().filter_map(|p| p.gpu_mem).sum::<u64>();
+        }
         self.h_gpu.push(self.gpu_total.min(100.0));
         if self.s.mem_total > 0 {
             self.h_mem
@@ -431,6 +431,7 @@ impl App {
             && let Some(j) = self.tasks_job.take()
         {
             self.startup_tasks = j.join().unwrap_or_default();
+            self.data_gen += 1;
         }
         if self.hw_job.as_ref().is_some_and(|j| j.is_finished())
             && let Some(j) = self.hw_job.take()
@@ -446,7 +447,7 @@ impl App {
                 Err(_) => format!("{name}: the action failed."),
             };
             // Show the new state straight away.
-            self.last_services = None;
+            self.worker.send(Cmd::Services);
         }
         let mut i = 0;
         while i < self.jobs.len() {
@@ -564,7 +565,12 @@ impl App {
 fn compare(a: &ProcRow, b: &ProcRow, col: Col) -> std::cmp::Ordering {
     use std::cmp::Ordering::Equal;
     match col {
-        Col::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        // Compared letter by letter, so sorting allocates nothing.
+        Col::Name => a
+            .name
+            .chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.name.chars().flat_map(char::to_lowercase)),
         Col::Pid => a.pid.cmp(&b.pid),
         Col::Parent => a.parent.cmp(&b.parent),
         Col::Status => a.status.cmp(&b.status),
@@ -590,25 +596,19 @@ fn compare(a: &ProcRow, b: &ProcRow, col: Col) -> std::cmp::Ordering {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Minimized: no sampling and no scheduled repaints, so the app goes idle.
-        if ctx.input(|i| i.viewport().minimized).unwrap_or(false) {
-            return;
+        // Minimized: the worker stops sampling and nothing asks for a repaint, so the app
+        // goes idle. Otherwise the worker wakes the window whenever a pass is ready.
+        self.minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        self.sync_worker();
+        let at = ctx.input(|i| i.time);
+        while let Some(up) = self.worker.poll() {
+            self.apply_update(up, at);
         }
-        let interval = self.interval();
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_tick);
-        if !self.primed || elapsed >= interval {
-            self.tick();
-            self.last_tick = now;
-            self.primed = true;
-            ctx.request_repaint_after(interval);
-        } else {
-            ctx.request_repaint_after(interval.saturating_sub(elapsed));
-        }
+        self.poll_jobs();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.view_dirty {
+        if self.view_dirty && self.tab == Tab::Processes {
             self.rebuild_view();
         }
         if self.tab == Tab::Startup {
@@ -663,7 +663,6 @@ impl App {
 }
 
 impl App {
-    /// Switches tab and makes the next tick run right away so the new view is filled.
     /// Opens Processes with `pid` selected and shown mid-list. Filters that would hide it are
     /// cleared, so the selection is always visible.
     pub fn show_process(&mut self, pid: u32) {
@@ -708,10 +707,11 @@ impl App {
         }
     }
 
+    /// Switches tab. The worker samples for it right away, so the new view is filled.
     pub fn set_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tab = tab;
-            self.primed = false;
+            self.sync_worker();
         }
     }
 
@@ -727,9 +727,8 @@ impl App {
 
     /// Forces the Startup tab to reload on the next tick.
     pub fn reload_startup(&mut self) {
-        self.last_startup = None;
         self.last_tasks = None;
-        self.primed = false;
+        self.worker.send(Cmd::Startup);
     }
 
     pub fn tasks_loading(&self) -> bool {

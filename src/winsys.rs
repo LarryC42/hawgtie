@@ -100,6 +100,30 @@ pub fn self_times() -> Option<(u64, u64)> {
     None
 }
 
+/// Ends a process. `Some(true)` when it was ended, `Some(false)` when Windows refused, and
+/// `None` when there is no such process.
+#[cfg(windows)]
+pub fn terminate(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // SAFETY: the handle is checked before use and closed exactly once.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return if GetLastError() == ERROR_INVALID_PARAMETER { None } else { Some(false) };
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        Some(ok)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate(_pid: u32) -> Option<bool> {
+    Some(false)
+}
+
 /// Thread count per process ID, from one toolhelp snapshot of every thread.
 #[cfg(windows)]
 pub fn thread_counts() -> std::collections::HashMap<u32, u32> {

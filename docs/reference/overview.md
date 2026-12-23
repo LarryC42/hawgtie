@@ -51,8 +51,10 @@ The **filter programs** box is ready for typing as soon as you open the tab. Typ
 | **Network** | Download and upload rate of the first adapter. | Performance, Network |
 | **Memory** | A ring lit for the share in use, with the amounts. | Performance, Memory |
 | **Disk** | Read and write rate. | Performance, Disk |
-| **Services** | How many are running, and how many automatic ones are stopped. | Services |
-| **Startup** | How many entries start at sign-in, and how many are running now. | Startup |
+| **Services** | A beam lit green for the share that is running, and amber for automatic services that are stopped. | Services |
+| **Startup** | A beam lit for the entries that start at sign-in: brighter for those running now. | Startup |
+
+The map and the cards never jump when new readings arrive. Bodies grow, shrink and change colour by degrees, a program that closes fades out, and the ribbons slide along as time passes.
 
 ## Freeze
 

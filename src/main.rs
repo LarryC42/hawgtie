@@ -23,6 +23,7 @@ mod startup;
 mod theme;
 mod ui;
 mod winsys;
+mod worker;
 
 use eframe::egui;
 
@@ -80,7 +81,7 @@ fn main() -> eframe::Result {
                 Some("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
                 _ => {}
             }
-            let mut app = app::App::new();
+            let mut app = app::App::new(&cc.egui_ctx);
             if let Some(tab) = &tab_arg {
                 app.open_at(tab);
             }
