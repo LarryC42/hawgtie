@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "hawgtie": {
-      "command": "C:/prj/taskmanager/target/release/hawgtie.exe",
+      "command": "C:/prj/hawgtie/hawgtie.exe",
       "args": ["--mcp"]
     }
   }
